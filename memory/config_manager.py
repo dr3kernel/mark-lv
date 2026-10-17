@@ -281,6 +281,17 @@ def save_brief_enabled(enabled: bool) -> None:
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
 
 
+def get_dashboard_lan_enabled() -> bool:
+    """Whether the dashboard is reachable from other devices on the LAN.
+    Off by default (binds to 127.0.0.1)."""
+    return bool(load_api_keys().get("dashboard_lan_enabled", False))
+
+
+def save_dashboard_lan_enabled(enabled: bool) -> None:
+    """Persist opt-in choice for LAN access to the dashboard."""
+    _save_flag("dashboard_lan_enabled", bool(enabled))
+
+
 # ── Audio devices ────────────────────────────────────────────────────────────
 # Stored as device NAMES, not sounddevice indices. Indices shift every time a
 # USB device is plugged in or removed, so a saved index silently starts pointing

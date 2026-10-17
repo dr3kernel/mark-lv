@@ -40,6 +40,22 @@ STATIC_DIR  = Path(__file__).parent / "static"
 PORT        = 8000
 MAX_UPLOAD_MB = 500
 
+_SESSION_TOKEN_TTL  = 12 * 3600       # 12 hours
+_DEVICE_TOKEN_TTL   = 30 * 86400      # 30 days
+_MAX_LOGIN_FAILURES = 5
+_LOGIN_WINDOW_SECS  = 60.0
+_LOGIN_BLOCK_SECS   = 300.0
+
+
+def _bind_host() -> str:
+    """Return '0.0.0.0' if LAN access is explicitly enabled, else '127.0.0.1'."""
+    try:
+        from memory.config_manager import get_dashboard_lan_enabled
+        return "0.0.0.0" if get_dashboard_lan_enabled() else "127.0.0.1"
+    except Exception:
+        return "127.0.0.1"
+
+
 
 def _make_uploads_dir() -> Path:
     """Return (and create) the cross-platform uploads folder."""
@@ -99,13 +115,16 @@ _CRYPTOJS_FILE = STATIC_DIR / "crypto-js.min.js"
 def _ensure_network_access(port: int) -> None:
     """Cross-platform, best-effort: open port in the OS firewall for LAN access.
 
-    Runs in a background thread — never blocks uvicorn startup.
-
-    Windows : writes a .bat file, runs it elevated via Windows ShellExecuteW
-              (native UAC dialog, guaranteed to appear). One-time setup.
-    macOS   : osascript admin dialog if the Application Firewall is on.
-    Linux   : pkexec GUI → sudo -n → prints manual command as fallback.
+    Only invoked when dashboard_lan_enabled is True (opt-in).
+    Without the flag, this function never executes netsh or ShellExecuteW.
     """
+    try:
+        from memory.config_manager import get_dashboard_lan_enabled
+        if not get_dashboard_lan_enabled():
+            return
+    except Exception:
+        return
+
     import sys, subprocess, os, tempfile, threading
 
     # ── Windows ──────────────────────────────────────────────────────────────
@@ -113,8 +132,6 @@ def _ensure_network_access(port: int) -> None:
         import ctypes, time
 
         port_rule = f"JARVIS Dashboard Port {port}"
-        prog_rule  = "JARVIS Dashboard Python"
-        py_exe     = sys.executable
 
         def _netsh_rule_exists(name: str) -> bool:
             try:
@@ -126,47 +143,14 @@ def _ensure_network_access(port: int) -> None:
             except Exception:
                 return False
 
-        def _network_is_public() -> bool:
-            try:
-                r = subprocess.run(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                     "(Get-NetConnectionProfile | "
-                     "Where-Object {$_.NetworkCategory -eq 'Public'} | "
-                     "Measure-Object).Count"],
-                    capture_output=True, text=True, timeout=6,
-                )
-                return r.stdout.strip() not in ("", "0")
-            except Exception:
-                return False
-
-        need_port    = not _netsh_rule_exists(port_rule)
-        need_prog    = not _netsh_rule_exists(prog_rule)
-        need_private = _network_is_public()
-
-        if not need_port and not need_prog and not need_private:
+        if _netsh_rule_exists(port_rule):
             return  # already fully configured
 
-        # Build a .bat file — netsh + powershell, runs fast when elevated
-        bat_lines = ["@echo off"]
-        if need_private:
-            bat_lines.append(
-                'powershell -NoProfile -NonInteractive -Command "'
-                'Get-NetConnectionProfile | '
-                "Where-Object {$_.NetworkCategory -eq 'Public'} | "
-                'Set-NetConnectionProfile -NetworkCategory Private"'
-            )
-        if need_port:
-            bat_lines.append(
-                f'netsh advfirewall firewall add rule '
-                f'name="{port_rule}" protocol=TCP dir=in '
-                f'localport={port} action=allow'
-            )
-        if need_prog:
-            bat_lines.append(
-                f'netsh advfirewall firewall add rule '
-                f'name="{prog_rule}" dir=in action=allow '
-                f'program="{py_exe}" enable=yes'
-            )
+        # Build a .bat file — only port rule restricted to LocalSubnet
+        bat_lines = [
+            "@echo off",
+            f'netsh advfirewall firewall add rule name="{port_rule}" protocol=TCP dir=in localport={port} action=allow remoteip=LocalSubnet'
+        ]
 
         bat_body = "\r\n".join(bat_lines) + "\r\n"
         fd, bat_path = tempfile.mkstemp(suffix=".bat", prefix="jarvis_fw_")
@@ -186,7 +170,7 @@ def _ensure_network_access(port: int) -> None:
                 [bat_path], capture_output=True, timeout=8, shell=True
             )
             if r.returncode == 0:
-                print(f"[Dashboard] Firewall configured for port {port}.")
+                print(f"[Dashboard] Firewall configured for port {port} (LocalSubnet).")
                 try:
                     os.unlink(bat_path)
                 except Exception:
@@ -196,8 +180,6 @@ def _ensure_network_access(port: int) -> None:
             pass
 
         # ── ShellExecuteW: native UAC elevation (most reliable on Windows) ────
-        # ShellExecuteW with verb "runas" always shows the UAC dialog regardless
-        # of UAC level settings. Non-blocking — uvicorn is already running.
         print("[Dashboard] One-time network setup required.")
         print("[Dashboard] >>> A Windows security dialog will appear — click 'Yes' <<<")
         try:
@@ -210,10 +192,8 @@ def _ensure_network_access(port: int) -> None:
                 0,          # SW_HIDE (run without a visible cmd window)
             )
             if int(ret) > 32:
-                # ShellExecuteW returns immediately; bat finishes in ~1 second.
-                # Sleep briefly so the rules are in place before the first retry.
                 time.sleep(2)
-                print(f"[Dashboard] Network setup complete — port {port} is open.")
+                print(f"[Dashboard] Network setup complete — port {port} is open for LocalSubnet.")
                 print("[Dashboard] Refresh your phone browser to connect.")
             else:
                 print("[Dashboard] Setup was not allowed.")
@@ -221,7 +201,6 @@ def _ensure_network_access(port: int) -> None:
         except Exception as e:
             print(f"[Dashboard] Firewall setup error: {e}")
         finally:
-            # Cleanup after the bat has had time to run
             def _cleanup(path: str) -> None:
                 time.sleep(5)
                 try:
@@ -317,7 +296,7 @@ def _ensure_crypto_js() -> None:
         print("[Dashboard] CryptoJS cached — will serve locally from now on.")
     except Exception as e:
         print(f"[Dashboard] CryptoJS download failed: {e}")
-        print(f"[Dashboard] Encryption will fall back to CDN load on client.")
+        print("[Dashboard] Encryption will fall back to CDN load on client.")
 
 
 _ensure_crypto_js()
@@ -457,7 +436,7 @@ class DashboardServer:
 
     def __init__(self):
         self._ip                          = _local_ip()
-        self._tokens: set[str]            = set()
+        self._tokens: dict[str, float]    = {}   # auth_token → expires_at
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
         self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
         self._clients: set[WebSocket]     = set()
@@ -466,12 +445,94 @@ class DashboardServer:
         self._wake_callback               = None
         self._connect_callback            = None
         self._pending_keys: dict[str, float] = {}
-        self._device_sessions: dict[str, dict] = {}  # device_token → {session_key}
+        self._device_sessions: dict[str, dict] = {}  # device_token → {"session_key": key, "expires_at": float}
+        self._login_failures: dict[str, list[float]] = {}  # ip → list[failure_timestamp]
+        self._blocked_ips: dict[str, float] = {}           # ip → blocked_until
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
         self._uploads_dir                 = UPLOADS_DIR
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
         self.app                          = self._build_app()
+
+    # ── rate-limiting & token management ──────────────────────────────────
+
+    def _get_client_ip(self, req: Request) -> str:
+        if req.client and req.client.host:
+            return req.client.host
+        forwarded = req.headers.get("x-forwarded-for")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        return "127.0.0.1"
+
+    def _is_ip_blocked(self, ip: str) -> bool:
+        now = time.time()
+        self._blocked_ips = {k: v for k, v in self._blocked_ips.items() if v > now}
+        return ip in self._blocked_ips
+
+    def _record_login_failure(self, ip: str) -> None:
+        now = time.time()
+        cutoff = now - _LOGIN_WINDOW_SECS
+        history = [t for t in self._login_failures.get(ip, []) if t > cutoff]
+        history.append(now)
+        if len(history) >= _MAX_LOGIN_FAILURES:
+            self._blocked_ips[ip] = now + _LOGIN_BLOCK_SECS
+            self._login_failures.pop(ip, None)
+        else:
+            self._login_failures[ip] = history
+
+    def _clear_login_failures(self, ip: str) -> None:
+        self._login_failures.pop(ip, None)
+
+    def _prune_expired(self) -> None:
+        now = time.time()
+        expired_tokens = [tok for tok, exp in self._tokens.items() if exp <= now]
+        for tok in expired_tokens:
+            self._tokens.pop(tok, None)
+            self._token_keys.pop(tok, None)
+        expired_devs = [
+            dt for dt, sess in self._device_sessions.items()
+            if sess.get("expires_at", 0) <= now
+        ]
+        for dt in expired_devs:
+            self._device_sessions.pop(dt, None)
+
+    def _is_token_valid(self, tok: str) -> bool:
+        if not tok:
+            return False
+        now = time.time()
+        exp = self._tokens.get(tok)
+        if exp is None:
+            return False
+        if exp <= now:
+            self._tokens.pop(tok, None)
+            self._token_keys.pop(tok, None)
+            return False
+        return True
+
+    def _add_token(self, tok: str, session_key: str, ttl: float = _SESSION_TOKEN_TTL) -> None:
+        self._tokens[tok] = time.time() + ttl
+        self._token_keys[tok] = session_key
+        self._aes_key(session_key)
+        self._prune_expired()
+
+    def _add_device_session(self, dev_tok: str, session_key: str, ttl: float = _DEVICE_TOKEN_TTL) -> None:
+        self._device_sessions[dev_tok] = {
+            "session_key": session_key,
+            "expires_at": time.time() + ttl,
+        }
+        self._prune_expired()
+
+    def _get_device_session(self, dev_tok: str) -> dict | None:
+        if not dev_tok:
+            return None
+        now = time.time()
+        sess = self._device_sessions.get(dev_tok)
+        if not sess:
+            return None
+        if sess.get("expires_at", 0) <= now:
+            self._device_sessions.pop(dev_tok, None)
+            return None
+        return sess
 
     # ── one-time key management ───────────────────────────────────────────
 
@@ -489,13 +550,15 @@ class DashboardServer:
 
     def get_url(self) -> str:
         proto = "https" if self._ssl_enabled() else "http"
-        return f"{proto}://{self._ip}:{PORT}"
+        host = self._ip if _bind_host() == "0.0.0.0" else "127.0.0.1"
+        return f"{proto}://{host}:{PORT}"
 
     def get_manual_url(self) -> str:
         """URL for manual browser entry. When HTTPS active, points to alias port (also HTTPS)."""
+        host = self._ip if _bind_host() == "0.0.0.0" else "127.0.0.1"
         if self._ssl_enabled():
-            return f"{self._ip}:{PORT + 1}"
-        return f"{self._ip}:{PORT}"
+            return f"{host}:{PORT + 1}"
+        return f"{host}:{PORT}"
 
     def _aes_key(self, session_key: str) -> bytes:
         if session_key not in self._aes_cache:
@@ -540,7 +603,7 @@ class DashboardServer:
 
         def _auth(req: Request) -> bool:
             tok = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
-            return bool(tok) and tok in self._tokens
+            return self._is_token_valid(tok)
 
         # serve CryptoJS from local cache, fallback to CDN redirect
         @app.get("/static/crypto.js")
@@ -560,22 +623,28 @@ class DashboardServer:
             # Auth is handled client-side via sessionStorage bearer token.
             # Server-side header auth can't work here because browser navigations
             # don't send custom headers (location.href doesn't carry Authorization).
+            host = self._ip if _bind_host() == "0.0.0.0" else "127.0.0.1"
             html = (self._app_html
-                    .replace("__IP__", self._ip)
+                    .replace("__IP__", host)
                     .replace("__PORT__", str(PORT)))
             return HTMLResponse(html)
 
         @app.post("/login")
         async def login(req: Request):
+            ip = self._get_client_ip(req)
+            if self._is_ip_blocked(ip):
+                return JSONResponse(
+                    {"ok": False, "error": "Too many failed attempts. Try again later."},
+                    status_code=429,
+                )
             body    = await req.json()
             entered = str(body.get("pin", "")).strip().upper()
             now     = time.time()
             if entered in self._pending_keys and self._pending_keys[entered] > now:
                 del self._pending_keys[entered]          # one-time use
+                self._clear_login_failures(ip)
                 tok = secrets.token_urlsafe(32)
-                self._tokens.add(tok)
-                self._token_keys[tok] = entered
-                self._aes_key(entered)                   # pre-derive & cache
+                self._add_token(tok, entered)
                 if self._connect_callback:
                     self._connect_callback()
                 asyncio.create_task(self.broadcast(
@@ -583,14 +652,29 @@ class DashboardServer:
                 ))
                 # Bearer token in response body — no cookies needed (works on any browser/HTTP)
                 return JSONResponse({"ok": True, "token": tok})
+            self._record_login_failure(ip)
             return JSONResponse({"ok": False, "error": "Invalid or expired key"},
                                 status_code=401)
 
         @app.get("/auto-login")
-        async def auto_login(key: str = ""):
+        async def auto_login(req: Request, key: str = ""):
             """QR code target — validates one-time key, creates session, redirects phone."""
+            ip = self._get_client_ip(req)
+            if self._is_ip_blocked(ip):
+                return HTMLResponse("""<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Too Many Attempts</title>
+<style>
+  body{background:#07090f;color:#f87171;font-family:sans-serif;
+       display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}
+  h2{color:#f87171;margin-bottom:12px}p{color:#5e6a7e;font-size:14px}
+</style></head>
+<body><div><h2>Too Many Attempts</h2>
+<p>Too many failed login attempts. Please wait 5 minutes before trying again.</p>
+</div></body></html>""", status_code=429)
+
             now = time.time()
             if not key or key not in self._pending_keys or self._pending_keys[key] <= now:
+                self._record_login_failure(ip)
                 return HTMLResponse("""<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
 <style>
@@ -600,15 +684,14 @@ class DashboardServer:
 </style></head>
 <body><div><h2>Link Expired</h2>
 <p>Press <strong style="color:#dde3ed">Remote Control</strong> in JARVIS to get a new QR code.</p>
-</div></body></html>""")
+</div></body></html>""", status_code=401)
 
             del self._pending_keys[key]
+            self._clear_login_failures(ip)
             tok     = secrets.token_urlsafe(32)
             dev_tok = secrets.token_urlsafe(32)
-            self._tokens.add(tok)
-            self._token_keys[tok] = key
-            self._aes_key(key)
-            self._device_sessions[dev_tok] = {"session_key": key}
+            self._add_token(tok, key)
+            self._add_device_session(dev_tok, key)
 
             if self._connect_callback:
                 self._connect_callback()
@@ -641,13 +724,12 @@ class DashboardServer:
             except Exception:
                 return JSONResponse({"ok": False}, status_code=400)
             dev_tok = (body.get("device_token") or "").strip()
-            if not dev_tok or dev_tok not in self._device_sessions:
+            sess = self._get_device_session(dev_tok)
+            if not sess:
                 return JSONResponse({"ok": False}, status_code=401)
-            session_key = self._device_sessions[dev_tok]["session_key"]
+            session_key = sess["session_key"]
             tok = secrets.token_urlsafe(32)
-            self._tokens.add(tok)
-            self._token_keys[tok] = session_key
-            self._aes_key(session_key)
+            self._add_token(tok, session_key)
             if self._connect_callback:
                 self._connect_callback()
             asyncio.create_task(self.broadcast(
@@ -696,7 +778,7 @@ class DashboardServer:
         @app.websocket("/ws/phone-audio")
         async def phone_audio_ws(websocket: WebSocket, token: str = ""):
             tok = token.strip()
-            if not tok or tok not in self._tokens:
+            if not tok or not self._is_token_valid(tok):
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
@@ -799,7 +881,7 @@ class DashboardServer:
         async def download_file(filename: str, token: str = ""):
             # Auth via query param — browser <a download> can't send custom headers
             tok = token.strip()
-            if not tok or tok not in self._tokens:
+            if not tok or not self._is_token_valid(tok):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
             safe = re.sub(r'[/\\]', '', filename)
             path = self._uploads_dir / safe
@@ -810,7 +892,7 @@ class DashboardServer:
         @app.websocket("/ws")
         async def ws_ep(websocket: WebSocket, token: str = ""):
             tok = token.strip()
-            if not tok or tok not in self._tokens:
+            if not tok or not self._is_token_valid(tok):
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
@@ -845,12 +927,15 @@ class DashboardServer:
         User types IP:8001 → Chrome tries https → self-signed cert warning → accept once → done."""
         ssl_key  = BASE_DIR / "config" / "certs" / "jarvis.key"
         ssl_cert = BASE_DIR / "config" / "certs" / "jarvis.crt"
-        asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT + 1)
+        bind_host = _bind_host()
+        if bind_host == "0.0.0.0":
+            asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT + 1)
         cfg = uvicorn.Config(
-            self.app, host="0.0.0.0", port=PORT + 1, log_level="warning",
+            self.app, host=bind_host, port=PORT + 1, log_level="warning",
             ssl_keyfile=str(ssl_key), ssl_certfile=str(ssl_cert),
         )
-        print(f"[Dashboard] Manual entry:  {self._ip}:{PORT + 1}  (type in browser, accept cert once)")
+        display_host = self._ip if bind_host == "0.0.0.0" else "127.0.0.1"
+        print(f"[Dashboard] Manual entry:  {display_host}:{PORT + 1}  (type in browser, accept cert once)")
         await uvicorn.Server(cfg).serve()
 
     async def serve(self) -> None:
@@ -859,9 +944,10 @@ class DashboardServer:
             print("[Dashboard] Run:  pip install fastapi 'uvicorn[standard]' cryptography")
             return
 
-        # Firewall setup runs in a thread — uvicorn starts immediately,
-        # no waiting for UAC dialogs or subprocess timeouts.
-        asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT)
+        bind_host = _bind_host()
+        # Firewall setup runs in a thread ONLY when LAN access is explicitly enabled
+        if bind_host == "0.0.0.0":
+            asyncio.get_event_loop().run_in_executor(None, _ensure_network_access, PORT)
 
         # Generate the TLS pair on first run so no private key ships in the repo.
         _ensure_certs()
@@ -874,11 +960,12 @@ class DashboardServer:
             asyncio.create_task(self._serve_alias())
 
         cfg = uvicorn.Config(
-            self.app, host="0.0.0.0", port=PORT, log_level="warning",
+            self.app, host=bind_host, port=PORT, log_level="warning",
             **({"ssl_keyfile": str(ssl_key), "ssl_certfile": str(ssl_cert)} if use_ssl else {}),
         )
 
         proto = "https" if use_ssl else "http"
-        print(f"[Dashboard] {proto}://{self._ip}:{PORT}")
+        display_host = self._ip if bind_host == "0.0.0.0" else "127.0.0.1"
+        print(f"[Dashboard] {proto}://{display_host}:{PORT}")
         print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")
         await uvicorn.Server(cfg).serve()
