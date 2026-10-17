@@ -85,6 +85,9 @@ from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
 from core.session_utils        import supervised, classify_live_error
+from core.logger               import setup_logger, get_logger
+
+logger = get_logger("jarvis")
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
 # again (wake-word mode only).
@@ -2202,8 +2205,7 @@ class JarvisLive:
                 # survive a reconnect would be the thing preventing one. Drop it
                 # once and let the next attempt start clean.
                 err_str = str(e)
-                print(f"[JARVIS] Error ({type(e).__name__}): {e}")
-                traceback.print_exc()
+                logger.error(f"[JARVIS] Error ({type(e).__name__}): {e}", exc_info=True)
 
                 category = classify_live_error(err_str)
 
@@ -2214,14 +2216,14 @@ class JarvisLive:
                     self.ui.prompt_reconfig()
                     while not self.ui._win._ready:
                         await asyncio.sleep(1)
-                    print("[JARVIS] New API key saved — reconnecting...")
+                    logger.info("[JARVIS] New API key saved — reconnecting...")
                     self._conn_backoff = 3
                     continue
 
                 # A resumption handle the server will not accept — expired, or
                 # belonging to a session it has since dropped.
                 if _resumed_with and (category == "resume_rejected" or "INVALID_ARGUMENT" in err_str):
-                    print("[JARVIS] 🔗 Resumption handle rejected — starting a fresh session")
+                    logger.warning("[JARVIS] 🔗 Resumption handle rejected — starting a fresh session")
                     self.ui.write_log("SYS: Could not restore the conversation — starting fresh.")
                     self._resume_handle = None
                     self._conn_backoff = 0
@@ -2250,7 +2252,7 @@ class JarvisLive:
                 # tried again on the next pass if the error persists.
                 if self._tuned_live and category == "tuning_rejected":
                     self._tuned_live = False
-                    print("[JARVIS] Live tuning rejected — reconnecting without it.")
+                    logger.warning("[JARVIS] Live tuning rejected — reconnecting without it.")
                     continue
 
                 # Proactive audio rejected by the server (preview API drift) —
@@ -2288,10 +2290,11 @@ class JarvisLive:
                 await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
 
             delay = getattr(self, "_conn_backoff", 3)
-            print(f"[JARVIS] Reconnecting in {delay}s...")
+            logger.info(f"[JARVIS] Reconnecting in {delay}s...")
             await asyncio.sleep(delay)
 
 def main():
+    setup_logger()
     ui = JarvisUI("face.png")
 
     def runner():
