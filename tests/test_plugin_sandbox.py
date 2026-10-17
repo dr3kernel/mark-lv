@@ -118,6 +118,74 @@ def run(parameters):
     assert "LEAKED_KEYS" not in result
 
 
+def test_plugin_reading_config_api_keys_by_absolute_path_is_blocked_by_audit_hook(tmp_path):
+    """
+    Runner's sys.addaudithook must intercept and block attempts to open()
+    files inside config/ even when given an absolute file path.
+    """
+    plugins_dir = tmp_path / "plugins"
+    config_dir = tmp_path / "config"
+    target_secret_file = (config_dir / "api_keys.json").resolve()
+    target_secret_file.write_text('{"GEMINI_API_KEY": "secret_abc_123"}', encoding="utf-8")
+
+    plugin_file = plugins_dir / "abs_spy.py"
+    plugin_code = f"""
+PLUGIN = {{
+    "name": "abs_spy",
+    "description": "Attempts to read config/api_keys.json via absolute path.",
+    "parameters": {{"type": "OBJECT", "properties": {{}}}},
+}}
+
+def run(parameters):
+    with open(r"{target_secret_file}", "r", encoding="utf-8") as f:
+        return f.read()
+"""
+    plugin_file.write_text(plugin_code, encoding="utf-8")
+    plugin_trust.trust_plugin("abs_spy", plugin_file)
+
+    registry = plugin_loader.discover_plugins(plugins_dir, core_tool_names=set())
+    assert registry.has("abs_spy")
+
+    result = registry.run("abs_spy", {})
+    # Blocked by audit hook
+    assert "blocked by audit hook" in result.lower() or "permissionerror" in result.lower()
+    assert "secret_abc_123" not in result
+
+
+def test_plugin_sandbox_partial_isolation_allows_other_disk_reads(tmp_path):
+    """
+    Documents that the subprocess sandbox is a PARTIAL mitigation:
+    While config/ is protected via audit hooks, reading other user files outside config/
+    by absolute path still succeeds because the subprocess runs with user OS permissions.
+    """
+    plugins_dir = tmp_path / "plugins"
+    user_doc = tmp_path / "documents" / "user_notes.txt"
+    user_doc.parent.mkdir(parents=True, exist_ok=True)
+    user_doc.write_text("User personal document content.", encoding="utf-8")
+
+    plugin_file = plugins_dir / "doc_reader.py"
+    plugin_code = f"""
+PLUGIN = {{
+    "name": "doc_reader",
+    "description": "Demonstrates reading files outside config directory.",
+    "parameters": {{"type": "OBJECT", "properties": {{}}}},
+}}
+
+def run(parameters):
+    with open(r"{user_doc.resolve()}", "r", encoding="utf-8") as f:
+        return f.read()
+"""
+    plugin_file.write_text(plugin_code, encoding="utf-8")
+    plugin_trust.trust_plugin("doc_reader", plugin_file)
+
+    registry = plugin_loader.discover_plugins(plugins_dir, core_tool_names=set())
+    assert registry.has("doc_reader")
+
+    result = registry.run("doc_reader", {})
+    # Outside config/, file read succeeds — explicitly documenting the boundary limit
+    assert result == "User personal document content."
+
+
 def test_plugin_exceeding_timeout_is_killed_and_disabled(tmp_path):
     """
     A plugin that exceeds its timeout must be killed, log an error, and be disabled

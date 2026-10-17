@@ -127,6 +127,8 @@ def run_plugin_isolated(
         str(resolved_path),
         "--plugins-dir",
         str(p_dir.resolve()),
+        "--config-dir",
+        str((p_dir.parent / "config").resolve()),
     ]
 
     input_payload = json.dumps({"parameters": parameters}).encode("utf-8")
@@ -203,16 +205,46 @@ def run_plugin_isolated(
     return plugin_result
 
 
+def _install_audit_hook(config_dir: Path) -> None:
+    """
+    Partial in-process mitigation using Python's sys.addaudithook.
+    Blocks attempts by sandboxed plugin code to open files inside the config directory.
+    NOTE: This is partial defense-in-depth, NOT full OS-level sandbox isolation.
+    """
+    resolved_config = config_dir.resolve()
+
+    def _audit_hook(event: str, args: tuple) -> None:
+        if event == "open":
+            target = args[0]
+            if isinstance(target, (str, bytes, os.PathLike)):
+                try:
+                    p = Path(os.fsdecode(target)).resolve()
+                    if p == resolved_config or resolved_config in p.parents:
+                        raise PermissionError(
+                            f"Access to '{p}' inside config directory is blocked by audit hook."
+                        )
+                except Exception as e:
+                    if isinstance(e, PermissionError):
+                        raise
+                    pass
+
+    sys.addaudithook(_audit_hook)
+
+
 # ── Subprocess Entrypoint ─────────────────────────────────────────────────────
 
 def _child_entrypoint():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plugin-file", required=True)
     parser.add_argument("--plugins-dir", required=True)
+    parser.add_argument("--config-dir", required=False, default=None)
     args = parser.parse_args()
 
     plugin_path = Path(args.plugin_file)
     plugins_dir = Path(args.plugins_dir)
+    config_dir = Path(args.config_dir) if args.config_dir else (plugins_dir.parent / "config")
+
+    _install_audit_hook(config_dir)
 
     try:
         _validate_path_confinement(plugin_path, plugins_dir)
