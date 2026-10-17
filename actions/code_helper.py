@@ -18,7 +18,9 @@ MAX_BUILD_ATTEMPTS = 3
 # Model choice lives in core/gemini.py, and so does the timeout and the
 # fallback ladder. Writing a model name here is what left this file hanging
 # forever whenever that one alias was unwell.
-from core import gemini
+from core import gemini, confirm
+
+_UNSAFE_CHARS = set('&|;<>^`"')
 
 
 def _get_api_key() -> str:
@@ -209,6 +211,18 @@ Fixed code:"""
 
 
 def _run_file(path: Path, args: list, timeout: int) -> str:
+    path_str = str(path)
+    if any(c in path_str for c in _UNSAFE_CHARS):
+        msg = f"Refused unsafe file path: '{path}'."
+        print(f"[Code] ⚠️ {msg}")
+        return msg
+
+    for a in (args or []):
+        if any(c in str(a) for c in _UNSAFE_CHARS):
+            msg = f"Refused unsafe argument: '{a}'."
+            print(f"[Code] ⚠️ {msg}")
+            return msg
+
     interpreters = {
         ".py":  [sys.executable],
         ".js":  ["node"],
@@ -222,26 +236,45 @@ def _run_file(path: Path, args: list, timeout: int) -> str:
     if not interp:
         return f"No interpreter for {path.suffix}."
 
-    try:
-        result = subprocess.run(
-            interp + [str(path)] + (args or []),
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=timeout, cwd=str(path.parent)
-        )
-        output = result.stdout.strip()
-        error  = result.stderr.strip()
-        parts  = []
-        if output: parts.append(f"Output:\n{output}")
-        if error:  parts.append(f"Stderr:\n{error}")
-        return "\n\n".join(parts) if parts else "Executed with no output."
+    if confirm.pending_title():
+        return ("There is already a confirmation waiting on screen. "
+                "Ask the user to answer that one first.")
 
-    except subprocess.TimeoutExpired:
-        return f"Timed out after {timeout}s."
-    except FileNotFoundError:
-        return f"Interpreter not found: {interp[0]}."
-    except Exception as e:
-        return f"Execution error: {e}"
+    cmd_list = interp + [str(path)] + [str(a) for a in (args or [])]
+    cmd_str = " ".join(cmd_list)
+    folder_str = str(path.parent)
+    title = f"Run {path.name}"
+    detail = f"Command: {cmd_str}\nDirectory: {folder_str}"
+    key = f"code_run_{path.name}"
+
+    def _execute() -> str:
+        try:
+            result = subprocess.run(
+                cmd_list,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=timeout, cwd=str(path.parent)
+            )
+            output = result.stdout.strip()
+            error  = result.stderr.strip()
+            parts  = []
+            if output: parts.append(f"Output:\n{output}")
+            if error:  parts.append(f"Stderr:\n{error}")
+            return "\n\n".join(parts) if parts else "Executed with no output."
+
+        except subprocess.TimeoutExpired:
+            return f"Timed out after {timeout}s."
+        except FileNotFoundError:
+            return f"Interpreter not found: {interp[0]}."
+        except Exception as e:
+            return f"Execution error: {e}"
+
+    return confirm.request(
+        key=key,
+        title=title,
+        detail=detail,
+        run=_execute,
+    )
 
 
 def _build(description, language, output_path, args, timeout, speak=None, player=None) -> str:
@@ -268,6 +301,10 @@ def _build(description, language, output_path, args, timeout, speak=None, player
             player.write_log(f"[Code] Attempt {attempt}...")
 
         last_output = _run_file(path, args, timeout)
+
+        if last_output.startswith("[CONFIRMATION_PENDING]") or "I cannot confirm" in last_output or last_output.startswith("Refused"):
+            if speak: speak(last_output)
+            return last_output
 
         if not _has_error(last_output):
             msg = (
@@ -464,7 +501,7 @@ def _screen_debug_action(description, file_path, player, speak=None) -> str:
         from google.genai import types
 
         image_bytes  = screenshot_path.read_bytes()
-        image_base64 = _image_to_base64(screenshot_path)
+        _image_to_base64(screenshot_path)
 
         user_question = description or "What error or problem do you see on the screen? How can it be fixed?"
 
@@ -494,7 +531,7 @@ Be specific and actionable. If you see an error message, quote it exactly."""
             return "Sir, I couldn't reach Gemini to analyse that screenshot."
 
         analysis = (response.text or "").strip()
-        print(f"[Code] ✅ Screen analysis complete")
+        print("[Code] ✅ Screen analysis complete")
 
         try:
             screenshot_path.unlink()

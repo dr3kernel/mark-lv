@@ -17,7 +17,11 @@ API_CONFIG_PATH  = BASE_DIR / "config" / "api_keys.json"
 PROJECTS_DIR     = Path.home() / "Desktop" / "JarvisProjects"
 MAX_FIX_ATTEMPTS = 5
 # Model choice, timeout and fallback ladder all live in core/gemini.py.
-from core import gemini
+from core import gemini, confirm
+
+_ALLOWED_RUN_COMMANDS = {"python", "py", "node", "npm", "npx"}
+_UNSAFE_SHELL_CHARS = set('&|;<>^`"')
+_PKG_REGEX = re.compile(r'^[A-Za-z0-9._-]+([<>=!~]=?[A-Za-z0-9.*]+)?$')
 
 MODEL_PLANNER    = gemini.SMART
 MODEL_WRITER     = gemini.SMART
@@ -243,9 +247,16 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not dependencies:
         return "No external dependencies."
 
+    for dep in dependencies:
+        dep_clean = dep.strip()
+        if not _PKG_REGEX.match(dep_clean):
+            msg = f"Refused invalid package name: '{dep}'."
+            print(f"[DevAgent] ⚠️ {msg}")
+            return msg
+
     to_install = []
     for dep in dependencies:
-        pkg_name = re.split(r"[>=<!]", dep)[0].strip()
+        pkg_name = re.split(r"[>=<!~]", dep)[0].strip()
         result = subprocess.run(
             [sys.executable, "-m", "pip", "show", pkg_name],
             capture_output=True, text=True
@@ -258,21 +269,40 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not to_install:
         return f"All dependencies already installed: {', '.join(dependencies)}"
 
-    print(f"[DevAgent] 📦 Installing: {to_install}")
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install"] + to_install,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=120, cwd=str(project_dir)
-        )
-        if result.returncode == 0:
-            return f"Installed: {', '.join(to_install)}"
-        return f"Install warning (non-fatal): {result.stderr[:200]}"
-    except subprocess.TimeoutExpired:
-        return "Dependency install timed out (non-fatal)."
-    except Exception as e:
-        return f"Install error (non-fatal): {e}"
+    if confirm.pending_title():
+        return ("There is already a confirmation waiting on screen. "
+                "Ask the user to answer that one first.")
+
+    cmd = [sys.executable, "-m", "pip", "install"] + to_install
+    cmd_str = " ".join(cmd)
+    folder_str = str(project_dir)
+    title = f"Install packages: {', '.join(to_install)}"
+    detail = f"Command: {cmd_str}\nDirectory: {folder_str}"
+    key = f"install_{project_dir.name}"
+
+    def _do_install() -> str:
+        print(f"[DevAgent] 📦 Installing: {to_install}")
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=120, cwd=str(project_dir)
+            )
+            if result.returncode == 0:
+                return f"Installed: {', '.join(to_install)}"
+            return f"Install warning (non-fatal): {result.stderr[:200]}"
+        except subprocess.TimeoutExpired:
+            return "Dependency install timed out (non-fatal)."
+        except Exception as e:
+            return f"Install error (non-fatal): {e}"
+
+    return confirm.request(
+        key=key,
+        title=title,
+        detail=detail,
+        run=_do_install,
+    )
 
 def _open_vscode(project_dir: Path) -> bool:
     vscode_candidates = [
@@ -282,9 +312,13 @@ def _open_vscode(project_dir: Path) -> bool:
     ]
     for cmd in vscode_candidates:
         try:
+            if cmd.lower().endswith(".cmd") or cmd.lower().endswith(".bat"):
+                args = ["cmd.exe", "/c", cmd, str(project_dir)]
+            else:
+                args = [cmd, str(project_dir)]
             subprocess.Popen(
-                [cmd, str(project_dir)],
-                shell=True,
+                args,
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
@@ -296,37 +330,75 @@ def _open_vscode(project_dir: Path) -> bool:
     return False
 
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
-    print(f"[DevAgent] 🚀 Running: {run_command}")
-    try:
-        parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = sys.executable
+    print(f"[DevAgent] 🚀 Preparing to run: {run_command}")
 
-        result = subprocess.run(
-            parts,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=timeout,
-            cwd=str(project_dir)
+    if any(c in run_command for c in _UNSAFE_SHELL_CHARS):
+        msg = f"Refused unsafe command: '{run_command}' contains disallowed characters."
+        print(f"[DevAgent] ⚠️ {msg}")
+        return msg
+
+    parts = run_command.strip().split()
+    if not parts:
+        return "No run command provided."
+
+    first_token = Path(parts[0]).name.lower()
+    first_token_base = first_token[:-4] if first_token.endswith(".exe") else first_token
+    if first_token_base not in _ALLOWED_RUN_COMMANDS:
+        msg = (
+            f"Refused command '{run_command}': "
+            f"first token '{parts[0]}' not in allowed list {sorted(_ALLOWED_RUN_COMMANDS)}"
         )
+        print(f"[DevAgent] ⚠️ {msg}")
+        return msg
 
-        stdout = result.stdout.strip()
-        stderr = result.stderr.strip()
+    exec_parts = list(parts)
+    if first_token_base in ("python", "py"):
+        exec_parts[0] = sys.executable
 
-        combined_parts = []
-        if stdout:
-            combined_parts.append(f"STDOUT:\n{stdout}")
-        if stderr:
-            combined_parts.append(f"STDERR:\n{stderr}")
+    if confirm.pending_title():
+        return ("There is already a confirmation waiting on screen. "
+                "Ask the user to answer that one first.")
 
-        return "\n\n".join(combined_parts) if combined_parts else "Ran with no output."
+    cmd_str = " ".join(exec_parts)
+    folder_str = str(project_dir)
+    title = f"Run {parts[0]} in {project_dir.name}"
+    detail = f"Command: {cmd_str}\nDirectory: {folder_str}"
+    key = f"run_{project_dir.name}"
 
-    except subprocess.TimeoutExpired:
-        return f"Timed out after {timeout}s — long-running app (server/GUI) is likely working."
-    except FileNotFoundError as e:
-        return f"Command not found: {e}"
-    except Exception as e:
-        return f"Run error: {e}"
+    def _execute() -> str:
+        try:
+            result = subprocess.run(
+                exec_parts,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=timeout,
+                cwd=str(project_dir)
+            )
+
+            stdout = result.stdout.strip()
+            stderr = result.stderr.strip()
+
+            combined_parts = []
+            if stdout:
+                combined_parts.append(f"STDOUT:\n{stdout}")
+            if stderr:
+                combined_parts.append(f"STDERR:\n{stderr}")
+
+            return "\n\n".join(combined_parts) if combined_parts else "Ran with no output."
+
+        except subprocess.TimeoutExpired:
+            return f"Timed out after {timeout}s — long-running app (server/GUI) is likely working."
+        except FileNotFoundError as e:
+            return f"Command not found: {e}"
+        except Exception as e:
+            return f"Run error: {e}"
+
+    return confirm.request(
+        key=key,
+        title=title,
+        detail=detail,
+        run=_execute,
+    )
 
 def _try_auto_install(error_output: str, project_dir: Path) -> bool:
     """If there is a ModuleNotFoundError, tries to auto-install the missing package."""
@@ -339,16 +411,8 @@ def _try_auto_install(error_output: str, project_dir: Path) -> bool:
 
     pkg = match.group(1).replace("_", "-").split(".")[0]
     print(f"[DevAgent] 🔧 Auto-installing missing package: {pkg}")
-    try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", pkg],
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=60, cwd=str(project_dir)
-        )
-        return result.returncode == 0
-    except Exception:
-        return False
+    res = _install_dependencies([pkg], project_dir)
+    return "Installed" in res
 
 def _fix_files(
     error_output: str,
@@ -521,6 +585,9 @@ def _build_project(
     if dependencies:
         install_result = _install_dependencies(dependencies, project_dir)
         log(install_result)
+        if install_result.startswith("[CONFIRMATION_PENDING]") or "I cannot confirm" in install_result or install_result.startswith("Refused"):
+            if speak: speak(install_result)
+            return install_result
 
     _open_vscode(project_dir)
 
@@ -531,6 +598,10 @@ def _build_project(
         log(f"Running project (attempt {attempt}/{MAX_FIX_ATTEMPTS})...")
         last_output = _run_project(run_command, project_dir, timeout)
         log(f"Output preview: {last_output[:150]}")
+
+        if last_output.startswith("[CONFIRMATION_PENDING]") or "I cannot confirm" in last_output or last_output.startswith("Refused"):
+            if speak: speak(last_output)
+            return last_output
 
         if not _has_error(last_output, run_command):
             msg = (

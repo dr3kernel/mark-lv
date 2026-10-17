@@ -1,10 +1,16 @@
+import os
+import re
 import time
 import subprocess
 import platform
 import shutil
 
+_URI_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*:[^\s&|;<>^"`]*$')
+_UNSAFE_CHARS = set('&|;<>^`"')
+
 try:
     import psutil
+    _ = psutil
     _PSUTIL = True
 except ImportError:
     _PSUTIL = False
@@ -78,12 +84,15 @@ def _normalize(raw: str) -> str:
     return raw  
 
 def _launch_windows(app_name: str) -> bool:
+    if any(c in app_name for c in _UNSAFE_CHARS):
+        print(f"[open_app] Refused unsafe application name: '{app_name}'")
+        return False
 
-    if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
+    resolved = shutil.which(app_name) or shutil.which(app_name.split(".")[0])
+    if resolved:
         try:
             subprocess.Popen(
-                app_name,
-                shell=True,
+                [resolved],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -93,12 +102,17 @@ def _launch_windows(app_name: str) -> bool:
             print(f"[open_app] subprocess failed: {e}")
 
     if ":" in app_name:
-        try:
-            subprocess.Popen(f"start {app_name}", shell=True)
-            time.sleep(1.0)
-            return True
-        except Exception:
-            pass
+        if _URI_RE.match(app_name):
+            try:
+                os.startfile(app_name)
+                time.sleep(1.0)
+                return True
+            except Exception as e:
+                print(f"[open_app] os.startfile failed: {e}")
+                return False
+        else:
+            print(f"[open_app] Refused invalid or unsafe URI: '{app_name}'")
+            return False
 
     try:
         import pyautogui
@@ -247,6 +261,10 @@ def open_app(
 
     if not app_name:
         return "No application name provided."
+
+    if any(c in app_name for c in _UNSAFE_CHARS):
+        print(f"[open_app] Refused unsafe application name: '{app_name}'")
+        return f"Refused unsafe application name: '{app_name}'"
 
     launcher = _OS_LAUNCHERS.get(_SYSTEM)
     if launcher is None:
