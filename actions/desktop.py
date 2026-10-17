@@ -120,19 +120,6 @@ def _build_sandbox() -> dict:
 
     if _PYAUTOGUI:
         sandbox["pyautogui"] = pyautogui
-
-    if _OS == "Windows":
-        try:
-            import winreg
-            sandbox["winreg"] = type("winreg", (), {
-                # Sadece okuma
-                "OpenKey":      winreg.OpenKey,
-                "QueryValueEx": winreg.QueryValueEx,
-                "HKEY_CURRENT_USER": winreg.HKEY_CURRENT_USER,
-            })()
-        except ImportError:
-            pass
-
     return sandbox
 
 

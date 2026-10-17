@@ -85,7 +85,17 @@ _session_dek: Optional[bytes] = None
 
 
 class DecryptionError(Exception):
-    """Raised when decryption fails due to invalid password, tampering, or corruption."""
+    """Base exception for crypto_store failures."""
+    pass
+
+
+class InvalidPasswordError(DecryptionError):
+    """Raised when password/tag verification indicates an incorrect master password."""
+    pass
+
+
+class CorruptedDataError(DecryptionError):
+    """Raised when header tampering, bad magic, invalid version, or ciphertext corruption is detected."""
     pass
 
 
@@ -160,7 +170,7 @@ def _unwrap_dek(wrapped_dek: bytes, kek: bytes, nonce: bytes) -> bytes:
     try:
         return aesgcm.decrypt(nonce, wrapped_dek, None)
     except InvalidTag as e:
-        raise DecryptionError("Invalid password or corrupted key header.") from e
+        raise InvalidPasswordError("Invalid password or corrupted key header.") from e
 
 
 def encrypt_memory(
@@ -235,7 +245,7 @@ def decrypt_memory(payload_bytes: bytes, password: str) -> dict[str, Any]:
         raise DecryptionError("Master password required to decrypt memory.")
 
     if len(payload_bytes) < HEADER_TOTAL_LEN + 16:  # header + at least 16 bytes GCM tag
-        raise DecryptionError("Encrypted payload truncated or too small.")
+        raise CorruptedDataError("Encrypted payload truncated or too small.")
 
     header = payload_bytes[:HEADER_TOTAL_LEN]
     ciphertext_and_tag = payload_bytes[HEADER_TOTAL_LEN:]
@@ -247,15 +257,15 @@ def decrypt_memory(payload_bytes: bytes, password: str) -> dict[str, Any]:
     )
 
     if magic != MAGIC:
-        raise DecryptionError(f"Invalid magic bytes in memory header: {magic!r}")
+        raise CorruptedDataError(f"Invalid magic bytes in memory header: {magic!r}")
 
     if version > CURRENT_VERSION:
-        raise DecryptionError(
+        raise CorruptedDataError(
             f"Unsupported or future encryption version {version} (current supported is {CURRENT_VERSION})."
         )
 
     if kdf_id != KDF_ALGO_SCRYPT:
-        raise DecryptionError(f"Unsupported KDF algorithm ID: {kdf_id}")
+        raise CorruptedDataError(f"Unsupported KDF algorithm ID: {kdf_id}")
 
     # Extract salt, nonces, and wrapped DEK
     offset = HEADER_PREFIX_LEN
@@ -272,24 +282,28 @@ def decrypt_memory(payload_bytes: bytes, password: str) -> dict[str, Any]:
         kek = _derive_kek(password, salt, n, r, p)
         dek = _unwrap_dek(wrapped_dek, kek, wrapped_dek_nonce)
         set_session_dek(dek)
+    except InvalidPasswordError:
+        raise
     except Exception as e:
-        raise DecryptionError(f"Invalid password or corrupted key header: {e}") from e
+        raise CorruptedDataError(f"Invalid password or corrupted key header: {e}") from e
 
     # Decrypt data payload verifying AAD
     try:
         aesgcm_data = AESGCM(dek)
         plaintext_bytes = aesgcm_data.decrypt(data_nonce, ciphertext_and_tag, associated_data=header)
     except InvalidTag as it:
-        raise DecryptionError("Authentication tag mismatch: data or header has been tampered with.") from it
+        raise CorruptedDataError("Authentication tag mismatch: data or header has been tampered with.") from it
 
     # Parse JSON
     try:
         data = json.loads(plaintext_bytes.decode("utf-8"))
         if not isinstance(data, dict):
-            raise DecryptionError("Root decrypted content must be a JSON object.")
+            raise CorruptedDataError("Root decrypted content must be a JSON object.")
         return data
+    except CorruptedDataError:
+        raise
     except Exception as je:
-        raise DecryptionError(f"Corrupt JSON inside decrypted memory: {je}") from je
+        raise CorruptedDataError(f"Corrupt JSON inside decrypted memory: {je}") from je
 
 
 def change_password(payload_bytes: bytes, old_password: str, new_password: str) -> bytes:

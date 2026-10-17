@@ -153,9 +153,8 @@ def load_memory() -> dict:
                         _log.error(f"Backup decryption also failed: {bak_err}", exc_info=True)
 
                 q_dest = None
-                # Quarantine if data is corrupted or tampered (tag mismatch, truncated, bad magic)
-                err_str = str(e).lower()
-                if "tag mismatch" in err_str or "tamper" in err_str or "truncated" in err_str or "magic" in err_str:
+                # Quarantine if data is corrupted or tampered (typed CorruptedDataError)
+                if isinstance(e, crypto_store.CorruptedDataError):
                     try:
                         q_dest = safe_io.quarantine(MEMORY_PATH, reason=str(e))
                     except Exception as q_err:

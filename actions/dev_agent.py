@@ -3,6 +3,7 @@ import sys
 import json
 import re
 import shlex
+import shutil
 import time
 from pathlib import Path
 
@@ -329,36 +330,62 @@ def _sanitize_project_dir(project_name: str) -> Path:
     return target_dir
 
 
+def _find_vscode_executable() -> Path | None:
+    """Locate real Code.exe binary without cmd.exe or batch wrappers."""
+    # 1. On Windows, check PATH specifically for an .exe binary (not .cmd or .bat)
+    which_code = shutil.which("Code.exe") or shutil.which("code.exe")
+    if which_code:
+        p = Path(which_code)
+        if p.exists() and p.is_file():
+            return p
+
+    # 2. Check standard Windows installation paths
+    if sys.platform == "win32":
+        candidates = [
+            Path.home() / "AppData" / "Local" / "Programs" / "Microsoft VS Code" / "Code.exe",
+            Path("C:/Program Files/Microsoft VS Code/Code.exe"),
+            Path("C:/Program Files (x86)/Microsoft VS Code/Code.exe"),
+        ]
+        for c in candidates:
+            if c.exists() and c.is_file():
+                return c
+
+    # 3. On non-Windows platforms (Darwin/Linux), check which("code")
+    if sys.platform != "win32":
+        which_unix = shutil.which("code")
+        if which_unix:
+            p = Path(which_unix)
+            if p.exists() and p.is_file():
+                return p
+
+    return None
+
+
 def _open_vscode(project_dir: Path) -> bool:
-    """Open VSCode with project_dir safely, fail-closed against cmd metacharacters."""
+    """Open VSCode with project_dir safely using the real executable binary, never cmd.exe."""
     dir_str = str(project_dir)
     if any(c in dir_str for c in _CMD_UNSAFE_CHARS):
         print(f"[DevAgent] ⚠️ Refused unsafe project path for VSCode: '{project_dir}'")
         return False
 
-    vscode_candidates = [
-        "code",
-        rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
-        r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
-    ]
-    for cmd in vscode_candidates:
-        try:
-            if cmd.lower().endswith(".cmd") or cmd.lower().endswith(".bat"):
-                args = ["cmd.exe", "/c", cmd, str(project_dir)]
-            else:
-                args = [cmd, str(project_dir)]
-            subprocess.Popen(
-                args,
-                shell=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            time.sleep(1.5)
-            print(f"[DevAgent] 💻 VSCode opened: {project_dir}")
-            return True
-        except Exception:
-            continue
-    return False
+    code_exe = _find_vscode_executable()
+    if not code_exe:
+        print("[DevAgent] ⚠️ VSCode executable (Code.exe) not found.")
+        return False
+
+    try:
+        subprocess.Popen(
+            [str(code_exe), str(project_dir)],
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1.5)
+        print(f"[DevAgent] 💻 VSCode opened: {project_dir}")
+        return True
+    except Exception as e:
+        print(f"[DevAgent] ⚠️ Failed to launch VSCode ({code_exe}): {e}")
+        return False
 
 
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:

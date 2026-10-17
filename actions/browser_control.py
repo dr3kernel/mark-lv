@@ -376,7 +376,14 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
     session restore) — exactly as if the user had opened it themselves.
     Works on all three of Windows / macOS / Linux.
     """
-    url = _normalize_url(url) if url and url.strip() else ""
+    raw_url = (url or "").strip()
+    if raw_url and raw_url != "about:blank":
+        from urllib.parse import urlparse
+        parsed = urlparse(raw_url)
+        if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+            return f"Refused unsafe URL scheme: '{parsed.scheme}'. Only http and https URLs are allowed."
+
+    url = _normalize_url(raw_url) if raw_url else ""
     if url == "about:blank":
         url = ""
 

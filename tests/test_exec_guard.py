@@ -94,7 +94,9 @@ def test_open_app_executable_shell_false(monkeypatch):
 # ── dev_agent._open_vscode tests ──────────────────────────────────────────────
 
 def test_open_vscode_cmd_and_shell_false(monkeypatch, tmp_path):
-    """Verify _open_vscode uses shell=False and ['cmd.exe', '/c', ...] for .cmd files."""
+    """Verify _open_vscode uses shell=False and [Code.exe, project_dir] directly without cmd.exe."""
+    import actions.dev_agent as dev_agent
+
     calls = []
 
     def mock_popen(args, **kwargs):
@@ -104,34 +106,26 @@ def test_open_vscode_cmd_and_shell_false(monkeypatch, tmp_path):
     monkeypatch.setattr("subprocess.Popen", mock_popen)
     monkeypatch.setattr(time, "sleep", lambda s: None)
 
+    fake_code = tmp_path / "Code.exe"
+    fake_code.write_text("", encoding="utf-8")
+    monkeypatch.setattr(dev_agent, "_find_vscode_executable", lambda: fake_code)
+
     fake_dir = tmp_path / "my_project"
-    _open_vscode(fake_dir)
+    res = _open_vscode(fake_dir)
 
-    assert len(calls) > 0
-    # First candidate is "code", which is not a .cmd
-    assert calls[0][0] == ["code", str(fake_dir)]
-    assert calls[0][1].get("shell") is False
+    assert res is True
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == [str(fake_code), str(fake_dir)]
+    assert kwargs.get("shell") is False
+    assert "cmd.exe" not in " ".join(str(a).lower() for a in args)
 
-    # Second candidate is a .cmd file, which must use cmd.exe /c
-    # Run loop again forcing exception on first call to trigger candidate 2 (.cmd)
+    # When no Code.exe is present, must return False without invoking cmd.exe
     calls.clear()
-    first = True
-    def mock_popen_fail_first(args, **kwargs):
-        nonlocal first
-        if first:
-            first = False
-            raise FileNotFoundError("code not found")
-        calls.append((args, kwargs))
-        return MagicMock()
-
-    monkeypatch.setattr("subprocess.Popen", mock_popen_fail_first)
-    _open_vscode(fake_dir)
-    assert len(calls) > 0
-    assert calls[0][0][0] == "cmd.exe"
-    assert calls[0][0][1] == "/c"
-    assert calls[0][0][2].endswith(".cmd")
-    assert calls[0][0][3] == str(fake_dir)
-    assert calls[0][1].get("shell") is False
+    monkeypatch.setattr(dev_agent, "_find_vscode_executable", lambda: None)
+    res_neg = _open_vscode(fake_dir)
+    assert res_neg is False
+    assert len(calls) == 0
 
 
 # ── dev_agent._run_project tests ──────────────────────────────────────────────

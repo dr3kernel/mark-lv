@@ -18,10 +18,15 @@ config/whatsapp_web/
 *credentials*.json
 .env
 .env.*
+config/plugin_trust.json
+plugin_trust.json
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
 memory/long_term.json
 memory/*.db
+memory/*.bak*
+memory/*.pre_encrypt.bak
+memory/*.enc
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
@@ -52,3 +57,4 @@ desktop.ini
 logs/
 downloads/
 screenshots/
+quarantine/
