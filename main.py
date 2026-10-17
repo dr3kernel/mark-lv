@@ -84,6 +84,7 @@ from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
+from core.session_utils        import supervised, classify_live_error
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
 # again (wake-word mode only).
@@ -2159,12 +2160,12 @@ class JarvisLive:
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())
                     tg.create_task(self._play_audio())
-                    tg.create_task(self._run_system_monitor())
-                    tg.create_task(self._run_background_monitor())
-                    tg.create_task(self._run_proactive_mode())
-                    tg.create_task(self._run_sleep_watch())
+                    tg.create_task(supervised("system_monitor", self._run_system_monitor, self.ui.write_log))
+                    tg.create_task(supervised("background_monitor", self._run_background_monitor, self.ui.write_log))
+                    tg.create_task(supervised("proactive_mode", self._run_proactive_mode, self.ui.write_log))
+                    tg.create_task(supervised("sleep_watch", self._run_sleep_watch, self.ui.write_log))
                     if self._dashboard:
-                        tg.create_task(self._relay_phone_audio())
+                        tg.create_task(supervised("phone_audio", self._relay_phone_audio, self.ui.write_log))
 
                     # Morning briefing — fires once per process launch (if enabled).
                     # Skipped in wake-word mode: it comes up asleep, and a briefing
@@ -2200,21 +2201,31 @@ class JarvisLive:
                 # assistant would never come back at all: the feature meant to
                 # survive a reconnect would be the thing preventing one. Drop it
                 # once and let the next attempt start clean.
-                if _resumed_with and (
-                    "resum" in str(e).lower()
-                    or "handle" in str(e).lower()
-                    or "INVALID_ARGUMENT" in str(e)
-                    or "NOT_FOUND" in str(e)
-                ):
+                err_str = str(e)
+                print(f"[JARVIS] Error ({type(e).__name__}): {e}")
+                traceback.print_exc()
+
+                category = classify_live_error(err_str)
+
+                # Invalid API key — evaluated first!
+                if category == "bad_key":
+                    self.ui.write_log("ERR: API key invalid — please re-enter your key.")
+                    self.ui.set_state("SLEEPING")
+                    self.ui.prompt_reconfig()
+                    while not self.ui._win._ready:
+                        await asyncio.sleep(1)
+                    print("[JARVIS] New API key saved — reconnecting...")
+                    self._conn_backoff = 3
+                    continue
+
+                # A resumption handle the server will not accept — expired, or
+                # belonging to a session it has since dropped.
+                if _resumed_with and (category == "resume_rejected" or "INVALID_ARGUMENT" in err_str):
                     print("[JARVIS] 🔗 Resumption handle rejected — starting a fresh session")
                     self.ui.write_log("SYS: Could not restore the conversation — starting fresh.")
                     self._resume_handle = None
                     self._conn_backoff = 0
                     continue
-
-                err_str = str(e)
-                print(f"[JARVIS] Error ({type(e).__name__}): {e}")
-                traceback.print_exc()
 
                 # Out of quota, or this model is not available to this key —
                 # step down the ladder and reconnect straight away. This is the
@@ -2237,14 +2248,7 @@ class JarvisLive:
                 # (preview API drift) — drop them first, because they are the
                 # newest fields and the cheapest to lose. Proactive audio is
                 # tried again on the next pass if the error persists.
-                if self._tuned_live and (
-                    "INVALID_ARGUMENT" in err_str
-                    or "Unknown name" in err_str
-                    or "unexpected keyword" in err_str
-                    or "realtime_input" in err_str.lower()
-                    or "media_resolution" in err_str.lower()
-                    or "thinking" in err_str.lower()
-                ):
+                if self._tuned_live and category == "tuning_rejected":
                     self._tuned_live = False
                     print("[JARVIS] Live tuning rejected — reconnecting without it.")
                     continue
@@ -2252,10 +2256,8 @@ class JarvisLive:
                 # Proactive audio rejected by the server (preview API drift) —
                 # drop it and reconnect with the plain config.
                 if self._enhanced_live and (
-                    "INVALID_ARGUMENT" in err_str
-                    or "proactiv" in err_str.lower()
-                    or "Unknown name" in err_str
-                    or "unexpected keyword" in err_str
+                    category == "proactive_rejected"
+                    or (category == "tuning_rejected" and "proactiv" in err_str.lower())
                 ):
                     self._enhanced_live = False
                     self.ui.write_log(
@@ -2263,23 +2265,8 @@ class JarvisLive:
                     )
                     continue
 
-                # Invalid API key — stop hammering the API, prompt re-configuration
-                if "API key not valid" in err_str or "1007" in err_str:
-                    self.ui.write_log("ERR: API key invalid — please re-enter your key.")
-                    self.ui.set_state("SLEEPING")
-                    self.ui.prompt_reconfig()
-                    while not self.ui._win._ready:
-                        await asyncio.sleep(1)
-                    print("[JARVIS] New API key saved — reconnecting...")
-                    _conn_backoff = 3
-                    continue
-
                 # Network / timeout errors — log clearly and back off
-                is_net_err = any(k in err_str for k in (
-                    "TimeoutError", "timed out", "getaddrinfo", "CancelledError",
-                    "ConnectionRefusedError", "OSError", "Cannot connect",
-                ))
-                if is_net_err:
+                if category == "network":
                     _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
                     self._conn_backoff = _conn_backoff
                     self.ui.write_log(
