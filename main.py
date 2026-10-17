@@ -55,6 +55,7 @@ from memory.memory_manager import (
     search_memory, set_trim_notifier,
 )
 from core.prompt_safety import wrap_untrusted, sanitize_text
+from core import payload_guard
 
 # The file-backed tools (open_app, web_search, browser_control, …) are no longer
 # imported or declared here — they self-describe via a TOOL dict in their own
@@ -1128,12 +1129,39 @@ class JarvisLive:
 
         return out
 
+    def _find_tool_parameters_schema(self, name: str) -> dict | None:
+        for decl in TOOL_DECLARATIONS:
+            if isinstance(decl, dict) and decl.get("name") == name:
+                return decl.get("parameters")
+        if hasattr(self, "_action_registry"):
+            for decl in self._action_registry.get_tool_declarations():
+                if isinstance(decl, dict) and decl.get("name") == name:
+                    return decl.get("parameters")
+        if hasattr(self, "_plugin_registry"):
+            for decl in self._plugin_registry.get_tool_declarations():
+                if isinstance(decl, dict) and decl.get("name") == name:
+                    return decl.get("parameters")
+        return None
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
 
         print(f"[JARVIS] 🔧 {name}  {args}")
         self.ui.set_state("THINKING")
+
+        schema = self._find_tool_parameters_schema(name)
+        if schema:
+            is_valid, err_msg = payload_guard.validate_tool_args(name, args, schema)
+            if not is_valid:
+                print(f"[JARVIS] ❌ Rejected tool '{name}' due to invalid arguments: {err_msg}")
+                if not self.ui.muted:
+                    self.ui.set_state("LISTENING")
+                return types.FunctionResponse(
+                    id=fc.id,
+                    name=name,
+                    response={"result": err_msg},
+                )
 
 
         if name == "save_memory":

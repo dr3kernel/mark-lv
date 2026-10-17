@@ -18,6 +18,12 @@ import string
 import time
 from pathlib import Path
 
+from core import payload_guard
+from core.payload_guard import sanitize_client_error
+from core.logger import get_logger
+
+_log = get_logger("dashboard")
+
 _DEPS_OK = False
 try:
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
@@ -637,7 +643,19 @@ class DashboardServer:
                     {"ok": False, "error": "Too many failed attempts. Try again later."},
                     status_code=429,
                 )
-            body    = await req.json()
+            raw_body = await req.body()
+            schema = {
+                "pin": {"type": str, "required": True, "max_chars": 64, "min_chars": 1}
+            }
+            ok, body, err_msg, status = payload_guard.validate_json_payload(
+                raw_body, schema=schema, max_bytes=4096, allow_extra=False
+            )
+            if not ok or body is None:
+                _log.warning(f"Rejected invalid /login payload from {ip}: {err_msg}")
+                return JSONResponse(
+                    {"ok": False, "error": sanitize_client_error(err_msg)},
+                    status_code=status,
+                )
             entered = str(body.get("pin", "")).strip().upper()
             now     = time.time()
             if entered in self._pending_keys and self._pending_keys[entered] > now:
@@ -719,10 +737,15 @@ class DashboardServer:
         @app.post("/api/device-login")
         async def device_login_ep(req: Request):
             """Return a fresh auth token for a previously paired device token."""
-            try:
-                body = await req.json()
-            except Exception:
-                return JSONResponse({"ok": False}, status_code=400)
+            raw_body = await req.body()
+            schema = {
+                "device_token": {"type": str, "required": True, "max_chars": 128, "min_chars": 1}
+            }
+            ok, body, err_msg, status = payload_guard.validate_json_payload(
+                raw_body, schema=schema, max_bytes=4096, allow_extra=False
+            )
+            if not ok or body is None:
+                return JSONResponse({"ok": False, "error": sanitize_client_error(err_msg)}, status_code=status)
             dev_tok = (body.get("device_token") or "").strip()
             sess = self._get_device_session(dev_tok)
             if not sess:
@@ -750,7 +773,18 @@ class DashboardServer:
         async def command(req: Request):
             if not _auth(req):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            body  = await req.json()
+            raw_body = await req.body()
+            cmd_schema = {
+                "text": {"type": str, "required": False, "max_chars": 2000},
+                "enc": {"type": str, "required": False, "max_chars": 8192},
+            }
+            ok, body, err_msg, status = payload_guard.validate_json_payload(
+                raw_body, schema=cmd_schema, max_bytes=16384, allow_extra=False
+            )
+            if not ok or body is None:
+                return JSONResponse({"error": sanitize_client_error(err_msg)}, status_code=status)
+            if not body or (not body.get("text") and not body.get("enc")):
+                return JSONResponse({"error": "Command must contain 'text' or 'enc'."}, status_code=400)
             token = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
             enc   = body.get("enc", "")
             if enc:
@@ -788,6 +822,9 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_bytes()
+                    if len(data) > 32768:
+                        _log.warning(f"Dropped oversized phone audio frame ({len(data)} bytes > 32 KB)")
+                        continue
                     try:
                         self._phone_audio_queue.put_nowait(
                             {"data": data, "mime_type": "audio/pcm"}
@@ -844,7 +881,7 @@ class DashboardServer:
                         dest.unlink(missing_ok=True)
                     except Exception:
                         pass
-                    return JSONResponse({"error": str(exc)}, status_code=500)
+                    return JSONResponse({"error": sanitize_client_error(exc)}, status_code=500)
 
                 asyncio.create_task(self.broadcast({
                     "type": "file_received",
@@ -904,7 +941,27 @@ class DashboardServer:
                     break
             try:
                 while True:
-                    data = await websocket.receive_json()
+                    message_text = await websocket.receive_text()
+                    if len(message_text.encode("utf-8")) > 16384:
+                        _log.warning("Oversized WebSocket text frame received, dropping.")
+                        continue
+
+                    ws_cmd_schema = {
+                        "type": {"type": str, "required": True, "max_chars": 32},
+                        "text": {"type": str, "required": False, "max_chars": 2000},
+                        "enc": {"type": str, "required": False, "max_chars": 8192},
+                    }
+                    ok, data, err_msg, _ = payload_guard.validate_json_payload(
+                        message_text,
+                        schema=ws_cmd_schema,
+                        max_bytes=16384,
+                        max_depth=3,
+                        allow_extra=False,
+                    )
+                    if not ok or not data:
+                        _log.warning(f"Invalid WebSocket message frame: {err_msg}")
+                        continue
+
                     if data.get("type") == "command":
                         enc = data.get("enc", "")
                         t   = self._decrypt(tok, enc) if enc else (data.get("text") or "").strip()
