@@ -2,6 +2,7 @@ import subprocess
 import sys
 import json
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -19,9 +20,13 @@ MAX_FIX_ATTEMPTS = 5
 # Model choice, timeout and fallback ladder all live in core/gemini.py.
 from core import gemini, confirm
 
-_ALLOWED_RUN_COMMANDS = {"python", "py", "node", "npm", "npx"}
-_UNSAFE_SHELL_CHARS = set('&|;<>^`"')
-_PKG_REGEX = re.compile(r'^[A-Za-z0-9._-]+([<>=!~]=?[A-Za-z0-9.*]+)?$')
+_ALLOWED_RUN_COMMANDS   = {"python", "py", "node", "npm", "npx"}
+_ALLOWED_PYTHON_MODULES = {"pip", "venv"}
+_ALLOWED_NPM_SUBCOMMANDS = {"run", "start", "test", "install", "ci"}
+_DISALLOWED_NODE_FLAGS  = {"-e", "--eval", "-p", "--print"}
+_UNSAFE_SHELL_CHARS     = set('&|;<>^`')
+_CMD_UNSAFE_CHARS       = set('&|^%!<>"\'`\r\n')
+_PKG_REGEX              = re.compile(r'^[A-Za-z0-9._-]+([<>=!~]=?[A-Za-z0-9.*]+)?$')
 
 MODEL_PLANNER    = gemini.SMART
 MODEL_WRITER     = gemini.SMART
@@ -304,7 +309,33 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
         run=_do_install,
     )
 
+def _sanitize_project_dir(project_name: str) -> Path:
+    """Sanitize project_name and ensure project_dir is strictly confined within PROJECTS_DIR."""
+    name = re.sub(r"[^A-Za-z0-9._ -]", "_", str(project_name or "")).strip()
+    while ".." in name:
+        name = name.replace("..", "_")
+    name = name.lstrip("/\\.").strip()
+    if not name:
+        name = "jarvis_project"
+
+    base_dir = PROJECTS_DIR.resolve()
+    target_dir = (base_dir / name).resolve()
+    try:
+        target_dir.relative_to(base_dir)
+        if target_dir == base_dir:
+            target_dir = base_dir / "jarvis_project"
+    except ValueError:
+        target_dir = base_dir / "jarvis_project"
+    return target_dir
+
+
 def _open_vscode(project_dir: Path) -> bool:
+    """Open VSCode with project_dir safely, fail-closed against cmd metacharacters."""
+    dir_str = str(project_dir)
+    if any(c in dir_str for c in _CMD_UNSAFE_CHARS):
+        print(f"[DevAgent] ⚠️ Refused unsafe project path for VSCode: '{project_dir}'")
+        return False
+
     vscode_candidates = [
         "code",
         rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
@@ -329,6 +360,7 @@ def _open_vscode(project_dir: Path) -> bool:
             continue
     return False
 
+
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Preparing to run: {run_command}")
 
@@ -337,12 +369,25 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
         print(f"[DevAgent] ⚠️ {msg}")
         return msg
 
-    parts = run_command.strip().split()
-    if not parts:
+    try:
+        raw_parts = shlex.split(run_command, posix=False)
+    except Exception as e:
+        msg = f"Refused malformed command syntax: {e}"
+        print(f"[DevAgent] ⚠️ {msg}")
+        return msg
+
+    if not raw_parts:
         return "No run command provided."
 
+    parts = []
+    for p in raw_parts:
+        if len(p) >= 2 and ((p.startswith('"') and p.endswith('"')) or (p.startswith("'") and p.endswith("'"))):
+            parts.append(p[1:-1])
+        else:
+            parts.append(p)
+
     first_token = Path(parts[0]).name.lower()
-    first_token_base = first_token[:-4] if first_token.endswith(".exe") else first_token
+    first_token_base = first_token[:-4] if first_token.endswith((".exe", ".cmd", ".bat")) else first_token
     if first_token_base not in _ALLOWED_RUN_COMMANDS:
         msg = (
             f"Refused command '{run_command}': "
@@ -352,8 +397,74 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
         return msg
 
     exec_parts = list(parts)
+    resolved_project_dir = project_dir.resolve()
+
     if first_token_base in ("python", "py"):
         exec_parts[0] = sys.executable
+        if "-c" in parts:
+            msg = f"Refused command '{run_command}': inline execution '-c' is disallowed."
+            print(f"[DevAgent] ⚠️ {msg}")
+            return msg
+        if "-m" in parts:
+            idx = parts.index("-m")
+            mod_name = parts[idx + 1].lower() if idx + 1 < len(parts) else ""
+            if mod_name not in _ALLOWED_PYTHON_MODULES:
+                allowed = sorted(_ALLOWED_PYTHON_MODULES)
+                msg = f"Refused python -m '{mod_name}': only allowed modules are {allowed}."
+                print(f"[DevAgent] ⚠️ {msg}")
+                return msg
+        else:
+            script_token = None
+            for arg in parts[1:]:
+                if not arg.startswith("-"):
+                    script_token = arg
+                    break
+            if script_token:
+                script_path = (project_dir / script_token).resolve()
+                try:
+                    script_path.relative_to(resolved_project_dir)
+                except ValueError:
+                    msg = f"Refused script '{script_token}': path resolves outside project directory."
+                    print(f"[DevAgent] ⚠️ {msg}")
+                    return msg
+
+    elif first_token_base == "node":
+        disallowed_flags = [f for f in parts[1:] if f.lower() in _DISALLOWED_NODE_FLAGS]
+        if disallowed_flags:
+            msg = f"Refused node command: inline evaluation flags {disallowed_flags} are disallowed."
+            print(f"[DevAgent] ⚠️ {msg}")
+            return msg
+        script_token = None
+        for arg in parts[1:]:
+            if not arg.startswith("-"):
+                script_token = arg
+                break
+        if script_token:
+            script_path = (project_dir / script_token).resolve()
+            try:
+                script_path.relative_to(resolved_project_dir)
+            except ValueError:
+                msg = f"Refused script '{script_token}': path resolves outside project directory."
+                print(f"[DevAgent] ⚠️ {msg}")
+                return msg
+
+    elif first_token_base == "npm":
+        subcmd = None
+        for arg in parts[1:]:
+            if not arg.startswith("-"):
+                subcmd = arg.lower()
+                break
+        if not subcmd or subcmd not in _ALLOWED_NPM_SUBCOMMANDS:
+            allowed = sorted(_ALLOWED_NPM_SUBCOMMANDS)
+            msg = f"Refused npm command: subcommand '{subcmd}' not in allowed list {allowed}."
+            print(f"[DevAgent] ⚠️ {msg}")
+            return msg
+
+    elif first_token_base == "npx":
+        if "--no-install" not in parts:
+            msg = f"Refused npx command '{run_command}': only allowed with --no-install."
+            print(f"[DevAgent] ⚠️ {msg}")
+            return msg
 
     if confirm.pending_title():
         return ("There is already a confirmation waiting on screen. "
@@ -530,9 +641,9 @@ def _build_project(
         return msg
 
     proj_name    = project_name or plan.get("project_name", "jarvis_project")
-    proj_name    = re.sub(r"[^\w\-]", "_", proj_name)
-    project_dir  = PROJECTS_DIR / proj_name
+    project_dir  = _sanitize_project_dir(proj_name)
     project_dir.mkdir(parents=True, exist_ok=True)
+    proj_name    = project_dir.name
 
     files        = plan.get("files", [])
     entry_point  = plan.get("entry_point", "main.py")
