@@ -135,3 +135,53 @@ def test_config_manager_uses_save_atomic_without_touching_real_keys(tmp_path, mo
     # Backup was created on second write
     bak = test_config.with_suffix(".json.bak")
     assert bak.exists()
+
+
+@pytest.mark.timeout(10)
+def test_nested_lock_pop_load_save_no_deadlock():
+    """
+    Regression test: pop_last_session, load_memory, and save_memory must not deadlock
+    when called nestedly or from the same thread holding _lock.
+    """
+    memory_manager.save_session_summary("Briefing on Arc Reactor status")
+    
+    # Outer lock acquisition simulating concurrent caller or internal wrapper
+    with memory_manager._lock:
+        mem = memory_manager.load_memory()
+        assert "sessions" in mem
+        memory_manager.save_memory(mem)
+        memory_manager.save_session_summary("Secondary nested session entry")
+        popped = memory_manager.pop_last_session()
+
+    assert popped is not None
+    assert popped["summary"] == "Secondary nested session entry"
+
+    # Subsequent pop executes cleanly
+    popped2 = memory_manager.pop_last_session()
+    assert popped2 is not None
+    assert popped2["summary"] == "Briefing on Arc Reactor status"
+
+
+def test_degraded_mode_hud_message_informs_quarantine_path(tmp_path, monkeypatch):
+    """
+    In degraded mode, the HUD notification must inform the exact path of the quarantined file.
+    """
+    mem_file = tmp_path / "long_term.json"
+    mem_file.write_text("{corrupt json payload without backup", encoding="utf-8")
+
+    hud_logs = []
+    memory_manager.set_trim_notifier(lambda msg: hud_logs.append(msg))
+
+    try:
+        memory_manager.load_memory()
+        assert memory_manager.is_degraded_mode() is True
+
+        assert len(hud_logs) == 1
+        hud_msg = hud_logs[0]
+        assert "DEGRADED MODE" in hud_msg
+        assert "quarentena" in hud_msg.lower() or "quarantined" in hud_msg.lower()
+        # Verify quarantine directory / file path is present in HUD message
+        assert "long_term" in hud_msg
+    finally:
+        memory_manager.set_trim_notifier(None)
+

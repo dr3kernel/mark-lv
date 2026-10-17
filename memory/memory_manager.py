@@ -1,11 +1,15 @@
 import json
 import re
 from datetime import datetime
-from threading import Lock
+from threading import RLock
 from pathlib import Path
 import sys
 
 from core import safe_io
+from core import prompt_safety
+from core.logger import get_logger
+
+_log = get_logger("memory")
 
 
 def get_base_dir() -> Path:
@@ -16,7 +20,7 @@ def get_base_dir() -> Path:
 
 BASE_DIR               = get_base_dir()
 MEMORY_PATH            = BASE_DIR / "memory" / "long_term.json"
-_lock                  = Lock()
+_lock                  = RLock()
 MAX_VALUE_LENGTH       = 380
 CURRENT_SCHEMA_VERSION = 1
 
@@ -92,11 +96,12 @@ def load_memory() -> dict:
                 allowed_types=(dict,),
             )
         except Exception as e:
-            print(f"[Memory] ⚠️ Primary memory load error: {e}")
+            _log.error(f"Primary memory load error: {e}", exc_info=True)
+            q_dest = None
             try:
-                safe_io.quarantine(MEMORY_PATH, reason=str(e))
+                q_dest = safe_io.quarantine(MEMORY_PATH, reason=str(e))
             except Exception as q_err:
-                print(f"[Memory] ⚠️ Quarantine failed: {q_err}")
+                _log.error(f"Quarantine failed: {q_err}", exc_info=True)
 
             bak_path = MEMORY_PATH.with_suffix(MEMORY_PATH.suffix + ".bak")
             if bak_path.exists():
@@ -108,7 +113,7 @@ def load_memory() -> dict:
                         allowed_types=(dict,),
                     )
                     if isinstance(bak_data, dict):
-                        print("[Memory] 🔄 Restored memory from backup (.bak).")
+                        _log.info("Restored memory from backup (.bak).")
                         if _trim_notifier:
                             try:
                                 _trim_notifier("SYS: Primary memory was corrupt; restored from backup (.bak).")
@@ -118,21 +123,24 @@ def load_memory() -> dict:
                         _degraded_reason = ""
                         return _normalize_and_migrate(bak_data)
                 except Exception as bak_err:
-                    print(f"[Memory] ⚠️ Backup load also failed: {bak_err}")
+                    _log.error(f"Backup load also failed: {bak_err}", exc_info=True)
 
             _degraded_mode = True
             _degraded_reason = f"Corrupt memory file ({e}) and no valid backup available."
-            print(f"[Memory] 🛑 ENTERED DEGRADED MODE: {_degraded_reason}")
+            if q_dest:
+                _degraded_reason += f" Quarantined to: {q_dest}"
+            _log.warning(f"ENTERED DEGRADED MODE: {_degraded_reason}")
             if _trim_notifier:
                 try:
-                    _trim_notifier("SYS: Memory corrupted and no backup found. Running in DEGRADED MODE (disk writes blocked).")
+                    q_dest_str = f" Arquivo em quarentena: {q_dest}" if q_dest else ""
+                    _trim_notifier(f"SYS: Memory corrupted and no backup found. Running in DEGRADED MODE (disk writes blocked).{q_dest_str}")
                 except Exception:
                     pass
             return _empty_memory()
 
         version = data.get("schema_version")
         if version is None:
-            print("[Memory] 📦 Migrating legacy memory file to schema_version 1.")
+            _log.info("Migrating legacy memory file to schema_version 1.")
             data = _normalize_and_migrate(data)
             safe_io.save_atomic(MEMORY_PATH, data, keep_backup=True)
             _degraded_mode = False
@@ -141,7 +149,7 @@ def load_memory() -> dict:
         elif version > CURRENT_SCHEMA_VERSION:
             _degraded_mode = True
             _degraded_reason = f"Unknown future schema_version {version} (current is {CURRENT_SCHEMA_VERSION})."
-            print(f"[Memory] 🛑 ENTERED DEGRADED MODE: {_degraded_reason}")
+            _log.warning(f"ENTERED DEGRADED MODE: {_degraded_reason}")
             if _trim_notifier:
                 try:
                     _trim_notifier(f"SYS: Unknown memory schema version {version}. Running in DEGRADED MODE (disk writes blocked).")
@@ -186,7 +194,7 @@ def _trim_to_limit(memory: dict) -> dict:
             break
         del memory[cat][key]
         dropped.append(f"{cat}/{key}")
-        print(f"[Memory] 🗑️  Trimmed {cat}/{key}")
+        _log.info(f"Trimmed {cat}/{key}")
     if dropped and _trim_notifier:
         try:
             _trim_notifier(
@@ -202,7 +210,7 @@ def save_memory(memory: dict, force_overwrite: bool = False) -> None:
         return
 
     if _degraded_mode and not force_overwrite:
-        print(f"[Memory] 🛑 save_memory BLOCKED due to degraded mode: {_degraded_reason}")
+        _log.warning(f"save_memory BLOCKED due to degraded mode: {_degraded_reason}")
         from core import confirm
         if confirm.pending_title():
             return
@@ -263,7 +271,7 @@ def update_memory(memory_update: dict) -> dict:
     memory = load_memory()
     if _recursive_update(memory, memory_update):
         save_memory(memory)
-        print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
+        _log.info(f"Saved: {list(memory_update.keys())}")
     return memory
 
 def _entry_value(entry) -> str:
@@ -422,7 +430,8 @@ def format_memory_for_prompt(memory: dict | None) -> str:
                        + (f" (+{len(indexed) - len(names)} more)"
                           if len(indexed) > len(names) else ""))
 
-    return "\n".join(out) + "\n"
+    raw_memory = "\n".join(out)
+    return prompt_safety.wrap_untrusted(raw_memory, rotulo="memoria_do_usuario", max_chars=4000) + "\n"
 
 
 # ── Recall ────────────────────────────────────────────────────────────────────
@@ -513,12 +522,29 @@ def remember(key: str, value: str, category: str = "notes") -> str:
 def forget(key: str, category: str = "notes") -> str:
     memory = load_memory()
     cat    = memory.get(category, {})
-    if key in cat:
-        del cat[key]
-        memory[category] = cat
-        save_memory(memory)
-        return f"Forgotten: {category}/{key}"
-    return f"Not found: {category}/{key}"
+    if key not in cat:
+        return f"Not found: {category}/{key}"
+
+    val = _entry_value(cat[key])
+
+    def _do_forget() -> str:
+        mem = load_memory()
+        c   = mem.get(category, {})
+        if key in c:
+            del c[key]
+            mem[category] = c
+            save_memory(mem)
+            _log.info(f"Forgotten: {category}/{key}")
+            return f"Forgotten: {category}/{key}"
+        return f"Not found: {category}/{key}"
+
+    from core import confirm
+    return confirm.request(
+        key=f"forget_{category}_{key}",
+        title=f"FORGET MEMORY: {category}/{key}",
+        detail=f"Erase memory entry '{category}/{key}' (Value: {val})?",
+        run=_do_forget,
+    )
 
 
 forget_memory = forget
@@ -546,13 +572,8 @@ def save_session_summary(summary: str, language: str = "") -> None:
         entry["language"] = language
     sessions.append(entry)
     memory["sessions"] = sessions[-_SESSION_MAX:]
-    with _lock:
-        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    print(f"[Memory] 📝 Session saved ({entry['date']}): {summary[:60]}…")
+    save_memory(memory)
+    _log.info(f"Session saved ({entry['date']}): {summary[:60]}…")
 
 
 def pop_last_session() -> dict | None:
@@ -564,17 +585,14 @@ def pop_last_session() -> dict | None:
         if not MEMORY_PATH.exists():
             return None
         try:
-            memory   = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+            memory = load_memory()
             sessions = memory.get("sessions", [])
             if not isinstance(sessions, list) or not sessions:
                 return None
             entry = sessions.pop()          # remove the last entry
             memory["sessions"] = sessions
-            MEMORY_PATH.write_text(
-                json.dumps(memory, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            save_memory(memory)
             return entry
         except Exception as e:
-            print(f"[Memory] ⚠️ pop_last_session error: {e}")
+            _log.error(f"pop_last_session error: {e}", exc_info=True)
             return None

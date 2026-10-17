@@ -54,6 +54,7 @@ from memory.memory_manager import (
     save_session_summary, pop_last_session,
     search_memory, set_trim_notifier,
 )
+from core.prompt_safety import wrap_untrusted, sanitize_text
 
 # The file-backed tools (open_app, web_search, browser_control, …) are no longer
 # imported or declared here — they self-describe via a TOOL dict in their own
@@ -1774,7 +1775,8 @@ class JarvisLive:
         lang_clause = (f" Speak this greeting in {lang}, then follow the "
                        f"user's own language from their first reply onward."
                        if lang else "")
-        name_clause = f" Address the user as {name}." if name else ""
+        safe_name = sanitize_text(name, max_chars=40)
+        name_clause = f" Address the user as {safe_name}." if safe_name else ""
 
         # Inject last session context if available — pop removes it so it's never repeated
         last = await asyncio.to_thread(pop_last_session)
@@ -1785,8 +1787,9 @@ class JarvisLive:
                 _when  = "earlier today" if _delta == 0 else ("yesterday" if _delta == 1 else f"{_delta} days ago")
             except Exception:
                 _when = "last time"
+            safe_summary = wrap_untrusted(last.get("summary", ""), rotulo="resumo_sessao_anterior", max_chars=300)
             session_clause = (
-                f" Also briefly and naturally mention that {_when}: {last['summary']}"
+                f" Also briefly and naturally mention that {_when}, the user discussed the following topic:\n{safe_summary}\n"
             )
 
         p1 = (

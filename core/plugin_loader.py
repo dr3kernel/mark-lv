@@ -12,12 +12,14 @@ import importlib.util
 import inspect
 import re
 import sys
-import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
 from memory.config_manager import get_plugin_enabled, get_plugin_config
+from core.logger import get_logger
+
+_log = get_logger("plugins")
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
@@ -95,7 +97,7 @@ class PluginRegistry:
         except Exception as e:
             self._logger(f"Plugin '{name}' crashed during run(): {e}")
             self._notify(f"Plugin '{name}' failed — see the console for details.")
-            traceback.print_exc()
+            _log.error(f"Plugin '{name}' crashed during run(): {e}", exc_info=True)
             return f"Sir, the '{name}' plugin failed: {e}"
 
     # -- called by ui.py's settings tab to render per-plugin config forms --
@@ -262,7 +264,7 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
         except Exception as e:
             rec = PluginRecord(name=path.stem, file=path.name,
                                 error=_load_error(path, plugins_dir, e))
-            traceback.print_exc()
+            _log.warning(f"Plugin '{path.name}' failed to load: {e}", exc_info=True)
 
         all_records.append(rec)
         if rec.valid:
