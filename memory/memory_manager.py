@@ -5,6 +5,8 @@ from threading import Lock
 from pathlib import Path
 import sys
 
+from core import safe_io
+
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -12,10 +14,22 @@ def get_base_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-BASE_DIR         = get_base_dir()
-MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
-_lock            = Lock()
-MAX_VALUE_LENGTH = 380
+BASE_DIR               = get_base_dir()
+MEMORY_PATH            = BASE_DIR / "memory" / "long_term.json"
+_lock                  = Lock()
+MAX_VALUE_LENGTH       = 380
+CURRENT_SCHEMA_VERSION = 1
+
+_degraded_mode: bool   = False
+_degraded_reason: str  = ""
+
+
+def is_degraded_mode() -> bool:
+    return _degraded_mode
+
+
+def get_degraded_reason() -> str:
+    return _degraded_reason
 
 # ── Why there are two very different numbers here ────────────────────────────
 #
@@ -46,6 +60,7 @@ PROMPT_MAX_PER_CATEGORY = 6
 
 def _empty_memory() -> dict:
     return {
+        "schema_version": CURRENT_SCHEMA_VERSION,
         "identity":      {},
         "preferences":   {},
         "projects":      {},
@@ -54,22 +69,89 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
+
+def _normalize_and_migrate(data: dict) -> dict:
+    base = _empty_memory()
+    for key in base:
+        if key not in data:
+            data[key] = base[key]
+    data["schema_version"] = CURRENT_SCHEMA_VERSION
+    return data
+
+
 def load_memory() -> dict:
+    global _degraded_mode, _degraded_reason
     if not MEMORY_PATH.exists():
         return _empty_memory()
     with _lock:
         try:
-            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                base = _empty_memory()
-                for key in base:
-                    if key not in data:
-                        data[key] = {}
-                return data
-            return _empty_memory()
+            data = safe_io.load_json_safe(
+                MEMORY_PATH,
+                max_bytes=5_000_000,
+                max_depth=15,
+                allowed_types=(dict,),
+            )
         except Exception as e:
-            print(f"[Memory] ⚠️ Load error: {e}")
+            print(f"[Memory] ⚠️ Primary memory load error: {e}")
+            try:
+                safe_io.quarantine(MEMORY_PATH, reason=str(e))
+            except Exception as q_err:
+                print(f"[Memory] ⚠️ Quarantine failed: {q_err}")
+
+            bak_path = MEMORY_PATH.with_suffix(MEMORY_PATH.suffix + ".bak")
+            if bak_path.exists():
+                try:
+                    bak_data = safe_io.load_json_safe(
+                        bak_path,
+                        max_bytes=5_000_000,
+                        max_depth=15,
+                        allowed_types=(dict,),
+                    )
+                    if isinstance(bak_data, dict):
+                        print("[Memory] 🔄 Restored memory from backup (.bak).")
+                        if _trim_notifier:
+                            try:
+                                _trim_notifier("SYS: Primary memory was corrupt; restored from backup (.bak).")
+                            except Exception:
+                                pass
+                        _degraded_mode = False
+                        _degraded_reason = ""
+                        return _normalize_and_migrate(bak_data)
+                except Exception as bak_err:
+                    print(f"[Memory] ⚠️ Backup load also failed: {bak_err}")
+
+            _degraded_mode = True
+            _degraded_reason = f"Corrupt memory file ({e}) and no valid backup available."
+            print(f"[Memory] 🛑 ENTERED DEGRADED MODE: {_degraded_reason}")
+            if _trim_notifier:
+                try:
+                    _trim_notifier("SYS: Memory corrupted and no backup found. Running in DEGRADED MODE (disk writes blocked).")
+                except Exception:
+                    pass
             return _empty_memory()
+
+        version = data.get("schema_version")
+        if version is None:
+            print("[Memory] 📦 Migrating legacy memory file to schema_version 1.")
+            data = _normalize_and_migrate(data)
+            safe_io.save_atomic(MEMORY_PATH, data, keep_backup=True)
+            _degraded_mode = False
+            _degraded_reason = ""
+            return data
+        elif version > CURRENT_SCHEMA_VERSION:
+            _degraded_mode = True
+            _degraded_reason = f"Unknown future schema_version {version} (current is {CURRENT_SCHEMA_VERSION})."
+            print(f"[Memory] 🛑 ENTERED DEGRADED MODE: {_degraded_reason}")
+            if _trim_notifier:
+                try:
+                    _trim_notifier(f"SYS: Unknown memory schema version {version}. Running in DEGRADED MODE (disk writes blocked).")
+                except Exception:
+                    pass
+            return _empty_memory()
+        else:
+            _degraded_mode = False
+            _degraded_reason = ""
+            return _normalize_and_migrate(data)
 
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
@@ -115,16 +197,35 @@ def _trim_to_limit(memory: dict) -> dict:
             pass
     return memory
 
-def save_memory(memory: dict) -> None:
+def save_memory(memory: dict, force_overwrite: bool = False) -> None:
     if not isinstance(memory, dict):
         return
-    memory = _trim_to_limit(memory)
-    MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with _lock:
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
+
+    if _degraded_mode and not force_overwrite:
+        print(f"[Memory] 🛑 save_memory BLOCKED due to degraded mode: {_degraded_reason}")
+        from core import confirm
+        if confirm.pending_title():
+            return
+        confirm.request(
+            key="overwrite_degraded_memory",
+            title="OVERWRITE CORRUPT MEMORY",
+            detail=f"Memory is in degraded mode ({_degraded_reason}). Overwriting will replace disk contents with current in-memory state.",
+            run=lambda: _force_save_memory(memory),
         )
+        return
+
+    _force_save_memory(memory)
+
+
+def _force_save_memory(memory: dict) -> str:
+    global _degraded_mode, _degraded_reason
+    memory = _normalize_and_migrate(memory)
+    memory = _trim_to_limit(memory)
+    with _lock:
+        safe_io.save_atomic(MEMORY_PATH, memory, keep_backup=True)
+        _degraded_mode = False
+        _degraded_reason = ""
+    return "Memory saved."
 
 
 def _truncate_value(val: str) -> str:
