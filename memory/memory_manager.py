@@ -5,11 +5,15 @@ from threading import RLock
 from pathlib import Path
 import sys
 
+from typing import Callable, Optional
+
 from core import safe_io
 from core import prompt_safety
+from core import crypto_store
 from core.logger import get_logger
 
 _log = get_logger("memory")
+_password_provider: Optional[Callable[[], Optional[str]]] = None
 
 
 def get_base_dir() -> Path:
@@ -26,6 +30,7 @@ CURRENT_SCHEMA_VERSION = 1
 
 _degraded_mode: bool   = False
 _degraded_reason: str  = ""
+_encryption_active: bool = False
 
 
 def is_degraded_mode() -> bool:
@@ -84,10 +89,93 @@ def _normalize_and_migrate(data: dict) -> dict:
 
 
 def load_memory() -> dict:
-    global _degraded_mode, _degraded_reason
+    global _degraded_mode, _degraded_reason, _encryption_active
     if not MEMORY_PATH.exists():
         return _empty_memory()
     with _lock:
+        # 1. Handle encrypted memory file
+        if crypto_store.is_encrypted_memory(MEMORY_PATH):
+            pwd = crypto_store.get_session_master_password()
+            if not pwd and _password_provider:
+                try:
+                    pwd = _password_provider()
+                    if pwd:
+                        crypto_store.set_session_master_password(pwd)
+                except Exception as p_err:
+                    _log.error(f"Error querying password provider: {p_err}", exc_info=True)
+
+            if not pwd:
+                _degraded_mode = True
+                _degraded_reason = "Encrypted memory locked: master password required. Disk writes blocked."
+                _log.warning(f"ENTERED DEGRADED MODE: {_degraded_reason}")
+                if _trim_notifier:
+                    try:
+                        _trim_notifier("SYS: Encrypted memory locked (master password required). Running in DEGRADED MODE (disk writes blocked).")
+                    except Exception:
+                        pass
+                return _empty_memory()
+
+            try:
+                raw_bytes = MEMORY_PATH.read_bytes()
+                data = crypto_store.decrypt_memory(raw_bytes, pwd)
+                _degraded_mode = False
+                _degraded_reason = ""
+                _encryption_active = True
+                return _normalize_and_migrate(data)
+            except Exception as e:
+                _log.error(f"Failed to decrypt primary memory: {e}", exc_info=True)
+
+                # Check fallback to backup (.bak)
+                bak_path = MEMORY_PATH.with_suffix(MEMORY_PATH.suffix + ".bak")
+                if bak_path.exists():
+                    try:
+                        bak_bytes = bak_path.read_bytes()
+                        if crypto_store.is_encrypted_memory(bak_bytes):
+                            bak_data = crypto_store.decrypt_memory(bak_bytes, pwd)
+                        else:
+                            bak_data = safe_io.load_json_safe(
+                                bak_path,
+                                max_bytes=5_000_000,
+                                max_depth=15,
+                                allowed_types=(dict,),
+                            )
+                        if isinstance(bak_data, dict):
+                            _log.info("Restored memory from backup (.bak).")
+                            if _trim_notifier:
+                                try:
+                                    _trim_notifier("SYS: Primary memory decryption failed; restored from backup (.bak).")
+                                except Exception:
+                                    pass
+                            _degraded_mode = False
+                            _degraded_reason = ""
+                            return _normalize_and_migrate(bak_data)
+                    except Exception as bak_err:
+                        _log.error(f"Backup decryption also failed: {bak_err}", exc_info=True)
+
+                q_dest = None
+                # Quarantine if data is corrupted or tampered (tag mismatch, truncated, bad magic)
+                err_str = str(e).lower()
+                if "tag mismatch" in err_str or "tamper" in err_str or "truncated" in err_str or "magic" in err_str:
+                    try:
+                        q_dest = safe_io.quarantine(MEMORY_PATH, reason=str(e))
+                    except Exception as q_err:
+                        _log.error(f"Quarantine failed: {q_err}", exc_info=True)
+
+                _degraded_mode = True
+                _degraded_reason = f"Memory decryption error ({e})."
+                if q_dest:
+                    _degraded_reason += f" Quarantined to: {q_dest}"
+                _log.warning(f"ENTERED DEGRADED MODE: {_degraded_reason}")
+                if _trim_notifier:
+                    try:
+                        q_dest_str = f" Arquivo em quarentena: {q_dest}" if q_dest else ""
+                        _trim_notifier(f"SYS: Memory corrupted and no backup found. Running in DEGRADED MODE (disk writes blocked).{q_dest_str}")
+                    except Exception:
+                        pass
+                return _empty_memory()
+
+        # 2. Handle unencrypted JSON memory file
+        _encryption_active = False
         try:
             data = safe_io.load_json_safe(
                 MEMORY_PATH,
@@ -230,10 +318,119 @@ def _force_save_memory(memory: dict) -> str:
     memory = _normalize_and_migrate(memory)
     memory = _trim_to_limit(memory)
     with _lock:
-        safe_io.save_atomic(MEMORY_PATH, memory, keep_backup=True)
+        pwd = crypto_store.get_session_master_password()
+        should_encrypt = (_encryption_active or (MEMORY_PATH.exists() and crypto_store.is_encrypted_memory(MEMORY_PATH))) and bool(pwd)
+        if should_encrypt:
+            # Re-use active session DEK with a fresh data nonce if file already exists
+            session_dek = crypto_store.get_session_dek()
+            existing_header = None
+            if session_dek and MEMORY_PATH.exists() and crypto_store.is_encrypted_memory(MEMORY_PATH):
+                try:
+                    with open(MEMORY_PATH, "rb") as f:
+                        hdr = f.read(crypto_store.HEADER_TOTAL_LEN)
+                    if len(hdr) == crypto_store.HEADER_TOTAL_LEN and hdr.startswith(crypto_store.MAGIC):
+                        existing_header = hdr
+                except Exception:
+                    existing_header = None
+
+            if session_dek and existing_header:
+                payload_bytes = crypto_store.encrypt_memory(memory, dek=session_dek, existing_header=existing_header)
+            else:
+                payload_bytes = crypto_store.encrypt_memory(memory, password=pwd)
+
+            crypto_store.save_atomic_bytes(MEMORY_PATH, payload_bytes, keep_backup=True)
+        else:
+            safe_io.save_atomic(MEMORY_PATH, memory, keep_backup=True)
         _degraded_mode = False
         _degraded_reason = ""
     return "Memory saved."
+
+
+def set_password_provider(fn: Optional[Callable[[], Optional[str]]]) -> None:
+    """Register a callback that requests master password when encrypted memory is locked."""
+    global _password_provider
+    _password_provider = fn
+
+
+def is_encryption_enabled() -> bool:
+    """Return True if memory on disk is encrypted or if encryption is actively enabled."""
+    if _encryption_active and crypto_store.get_session_master_password():
+        return True
+    return MEMORY_PATH.exists() and crypto_store.is_encrypted_memory(MEMORY_PATH)
+
+
+def enable_encryption(password: str) -> None:
+    """
+    Enable envelope encryption with the specified master password.
+    Migrates existing unencrypted memory with prior backup.
+    """
+    global _encryption_active
+    if not password:
+        raise ValueError("Master password cannot be empty.")
+    with _lock:
+        crypto_store.set_session_master_password(password)
+        _encryption_active = True
+        if MEMORY_PATH.exists() and not crypto_store.is_encrypted_memory(MEMORY_PATH):
+            crypto_store.migrate_unencrypted_to_encrypted(
+                unencrypted_path=MEMORY_PATH,
+                encrypted_path=MEMORY_PATH,
+                password=password,
+            )
+        else:
+            mem = load_memory()
+            _force_save_memory(mem)
+
+
+def disable_encryption() -> None:
+    """Disable active encryption state in memory (primarily for testing and session reset)."""
+    global _encryption_active
+    _encryption_active = False
+    crypto_store.clear_session_master_password()
+
+
+def change_master_password(old_password: str, new_password: str) -> None:
+    """Change the master password by re-wrapping the DEK."""
+    if not MEMORY_PATH.exists() or not crypto_store.is_encrypted_memory(MEMORY_PATH):
+        raise ValueError("Memory is not currently encrypted.")
+    with _lock:
+        raw_bytes = MEMORY_PATH.read_bytes()
+        new_payload = crypto_store.change_password(raw_bytes, old_password, new_password)
+        crypto_store.save_atomic_bytes(MEMORY_PATH, new_payload, keep_backup=True)
+        crypto_store.set_session_master_password(new_password)
+        _log.info("Master password successfully changed (DEK re-wrapped).")
+
+
+def export_encrypted_backup(dest_path: Path | str, password: Optional[str] = None) -> Path:
+    """
+    Export an encrypted memory backup to dest_path.
+    Explicit notice: Without the master password, this backup is mathematically unrecoverable.
+    """
+    with _lock:
+        mem = load_memory()
+        pwd = password or crypto_store.get_session_master_password()
+        if not pwd:
+            raise ValueError("Master password required to export encrypted backup.")
+        encrypted_bytes = crypto_store.encrypt_memory(mem, pwd)
+        dest = crypto_store.export_backup(encrypted_bytes, dest_path)
+        if _trim_notifier:
+            try:
+                _trim_notifier(f"SYS: Backup criptografado exportado para {dest.name}. ATENÇÃO: Sem a senha os dados são irrecuperáveis.")
+            except Exception:
+                pass
+        return dest
+
+
+def import_encrypted_backup(src_path: Path | str, password: str) -> None:
+    """Import and decrypt an encrypted memory backup, replacing current memory."""
+    with _lock:
+        imported_data = crypto_store.import_backup(src_path, password)
+        crypto_store.set_session_master_password(password)
+        _force_save_memory(imported_data)
+        if _trim_notifier:
+            try:
+                _trim_notifier("SYS: Backup criptografado importado com sucesso.")
+            except Exception:
+                pass
 
 
 def _truncate_value(val: str) -> str:

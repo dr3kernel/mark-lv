@@ -35,6 +35,12 @@ SENSITIVE_PATTERNS = [
     (re.compile(r"(?i)\b(password[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
     # dek=... or dek: ... (Data Encryption Key)
     (re.compile(r"(?i)\b(dek[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
+    # kek=... or kek: ... (Key Encryption Key)
+    (re.compile(r"(?i)\b(kek[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
+    # master_password=... or master_password: ...
+    (re.compile(r"(?i)\b(master_password[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
+    # master_key=... or master_key: ...
+    (re.compile(r"(?i)\b(master_key[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
 ]
 
 
