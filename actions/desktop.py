@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import platform
 from pathlib import Path
+import ast
+import time
 from datetime import datetime
 
 try:
@@ -16,6 +18,54 @@ except ImportError:
     _PYAUTOGUI = False
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
+
+from core import confirm
+
+ENABLE_DESKTOP_EXEC: bool = False
+MAX_CODE_LENGTH: int = 4096
+
+_DISALLOWED_NAMES = {
+    "getattr", "open", "ctypes", "eval", "exec", "compile",
+    "__import__", "os", "sys", "subprocess", "socket",
+}
+
+_DISALLOWED_ATTRS = {
+    "windll", "cdll", "system", "popen", "spawn",
+}
+
+
+def _validate_code_ast(code: str) -> tuple[bool, str]:
+    """
+    AST-level syntax and semantic check as a defense-in-depth measure.
+
+    SECURITY NOTE:
+    AST validation is NOT an operating system sandbox. It provides an extra layer of
+    defense to reject dangerous identifiers, imports, and dunder traversals, but human
+    review via the confirmation gate and keeping ENABLE_DESKTOP_EXEC=False are the primary
+    safeguards.
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        return False, f"Syntax error in code: {e}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False, "Import statements are disallowed."
+
+        if isinstance(node, ast.Name):
+            if node.id.startswith("__"):
+                return False, f"Dunder identifier '{node.id}' is disallowed."
+            if node.id.lower() in _DISALLOWED_NAMES:
+                return False, f"Disallowed identifier: '{node.id}'."
+
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                return False, f"Dunder attribute access '{node.attr}' is disallowed."
+            if node.attr.lower() in _DISALLOWED_ATTRS:
+                return False, f"Disallowed attribute access: '{node.attr}'."
+
+    return True, ""
 
 
 def _get_base_dir() -> Path:
@@ -36,16 +86,24 @@ def _get_desktop() -> Path:
     return Path.home() / "Desktop"
 
 def _build_sandbox() -> dict:
-    import time
+    """
+    Build a restricted dictionary environment for code execution.
 
+    SECURITY NOTE:
+    Restricting __builtins__ and globals does NOT create a true operating system sandbox
+    in Python. Dunder traversing, memory exhaustion, and native interpreter quirks can
+    theoretically bypass dictionary-level restrictions. Therefore, ENABLE_DESKTOP_EXEC
+    is False by default, and human confirmation via confirm.request is the primary gate.
+    """
     safe_builtins = {
         "print": print,
         "len": len, "str": str, "int": int, "float": float,
         "bool": bool, "list": list, "dict": dict, "tuple": tuple,
         "range": range, "enumerate": enumerate, "sorted": sorted,
-        "isinstance": isinstance, "hasattr": hasattr, "getattr": getattr,
+        "isinstance": isinstance, "hasattr": hasattr,
         "max": max, "min": min, "sum": sum, "abs": abs,
         "zip": zip, "map": map, "filter": filter,
+        "__import__": None,
     }
 
     sandbox = {
@@ -65,9 +123,7 @@ def _build_sandbox() -> dict:
 
     if _OS == "Windows":
         try:
-            import ctypes
             import winreg
-            sandbox["ctypes"] = ctypes
             sandbox["winreg"] = type("winreg", (), {
                 # Sadece okuma
                 "OpenKey":      winreg.OpenKey,
@@ -80,7 +136,27 @@ def _build_sandbox() -> dict:
     return sandbox
 
 
-def _execute_generated_code(code: str, player=None) -> str:
+def _execute_generated_code(code: str, player=None, timeout: float = 5.0) -> str:
+    """
+    Execute Python code safely if ENABLE_DESKTOP_EXEC is explicitly True.
+
+    Timeout implementation and limitations:
+    Timeout is enforced via sys.settrace in the executing thread. On each Python bytecode
+    instruction/line, the tracer compares elapsed time against the deadline and raises
+    TimeoutError, which interrupts Python loops and statements cleanly without signals.
+    CRITICAL LIMITATION: sys.settrace only fires during pure Python bytecode evaluation.
+    It CANNOT interrupt blocking C extension or OS calls while they wait, such as
+    time.sleep(), blocking network/file I/O, or blocking pyautogui calls.
+    Because of this inherent limitation, timeout via settrace is only a secondary defense;
+    keeping ENABLE_DESKTOP_EXEC=False by default and requiring human confirmation via
+    confirm.request remain the essential and primary security boundaries.
+    """
+    if not ENABLE_DESKTOP_EXEC:
+        return (
+            "Desktop code execution (exec) is disabled by default for security. "
+            "Use 'computer_control' for desktop actions."
+        )
+
     if not code or code.strip() == "UNSAFE":
         return "This action cannot be performed safely."
 
@@ -89,69 +165,62 @@ def _execute_generated_code(code: str, player=None) -> str:
         lines = code.split("\n")
         code  = "\n".join(lines[1:-1]).strip()
 
-    sandbox      = _build_sandbox()
-    output_lines = []
-    sandbox["__builtins__"]["print"] = lambda *a: output_lines.append(" ".join(str(x) for x in a))
+    if len(code) > MAX_CODE_LENGTH:
+        return (
+            f"Refused code: length ({len(code)}) exceeds maximum limit of "
+            f"{MAX_CODE_LENGTH} bytes."
+        )
 
-    try:
-        exec(compile(code, "<jarvis_desktop>", "exec"), sandbox)
-        return "\n".join(output_lines) if output_lines else "Done."
-    except Exception as e:
-        print(f"[Desktop] Exec error: {e}\nCode:\n{code[:300]}")
-        return f"Execution error: {e}"
+    is_valid, err_msg = _validate_code_ast(code)
+    if not is_valid:
+        return f"Refused unsafe code: {err_msg}"
+
+    if confirm.pending_title():
+        return ("There is already a confirmation waiting on screen. "
+                f"Please resolve '{confirm.pending_title()}' first.")
+
+    def _do_exec() -> str:
+        sandbox      = _build_sandbox()
+        output_lines = []
+        sandbox["__builtins__"]["print"] = lambda *a: output_lines.append(" ".join(str(x) for x in a))
+
+        start_time = time.time()
+        def _tracer(frame, event, arg):
+            if time.time() - start_time > timeout:
+                raise TimeoutError(f"Code execution timed out after {timeout} seconds.")
+            return _tracer
+
+        old_trace = sys.gettrace()
+        sys.settrace(_tracer)
+        try:
+            compiled = compile(code, "<jarvis_desktop>", "exec")
+            exec(compiled, sandbox)
+            return "\n".join(output_lines) if output_lines else "Done."
+        except TimeoutError as e:
+            return f"Execution error: {e}"
+        except Exception as e:
+            print(f"[Desktop] Exec error: {e}\nCode:\n{code[:300]}")
+            return f"Execution error: {e}"
+        finally:
+            sys.settrace(old_trace)
+
+    return confirm.request(
+        key="desktop_exec",
+        title="EXECUTE DESKTOP CODE",
+        detail=f"Target: actions/desktop.py (exec)\n\nCode to execute:\n{code}",
+        run=_do_exec,
+    )
 
 
 def _ask_gemini_for_desktop_action(task: str) -> str:
-
-    from google import genai as _genai
-
-    desktop = str(_get_desktop())
-
-    os_specific = ""
-    if _OS == "Windows":
-        os_specific = "- ctypes (Windows API calls, read-only)\n- winreg (registry READ only)"
-    elif _OS == "Darwin":
-        os_specific = "- subprocess is NOT available; use pyautogui or Path only"
-    else:
-        os_specific = "- subprocess is NOT available; use pyautogui or Path only"
-
-    prompt = f"""You are a desktop automation assistant.
-Current OS: {_OS}
-Desktop path: {desktop}
-
-Generate safe Python code to accomplish the task below.
-Allowed modules ONLY:
-- pyautogui (mouse, keyboard — if needed)
-- pathlib.Path (file/folder inspection only, no deletion)
-- shutil.copy2, shutil.copytree, shutil.disk_usage (NO move, NO rmtree)
-- os_path (os.path equivalent, read-only)
-- time.sleep
-{os_specific}
-
-Hard rules:
-- NO file deletion (no unlink, no rmtree, no remove)
-- NO subprocess calls
-- NO exec() or eval() inside the code
-- NO import statements (modules are pre-injected)
-- NO file write operations except explicitly requested
-- If task cannot be done safely with these tools, output exactly: UNSAFE
-
-Output ONLY the Python code. No explanation, no markdown, no backticks.
-
-Task: {task}"""
-
-    try:
-        from core import gemini
-        response = gemini.call(prompt, tier=gemini.SMART, timeout_ms=30_000)
-        if response is None:
-            return "ERROR: every Gemini model on the ladder failed"
-        code = (response.text or "").strip()
-        if code.startswith("```"):
-            lines = code.split("\n")
-            code  = "\n".join(lines[1:-1]).strip()
-        return code
-    except Exception as e:
-        return f"ERROR: {e}"
+    """
+    Deprecated: Dynamic code generation for desktop automation is disabled for security.
+    Mouse and keyboard actions are handled directly and safely by actions/computer_control.py.
+    """
+    return (
+        "Refused: Dynamic desktop code generation is disabled for security. "
+        "Use 'computer_control' for desktop automation."
+    )
 
 def set_wallpaper(image_path: str) -> str:
     path = Path(image_path).expanduser().resolve()
@@ -460,21 +529,18 @@ def desktop_control(
             return get_desktop_stats()
 
         elif action == "task" or task:
-            actual_task = task or params.get("description", "")
-            if not actual_task:
-                return "Please describe what you want to do on the desktop."
-
-            print(f"[Desktop] Asking Gemini: {actual_task}")
-            if player:
-                player.write_log("[Desktop] Generating action...")
-
-            code = _ask_gemini_for_desktop_action(actual_task)
-            return _execute_generated_code(code, player=player)
+            return (
+                "Arbitrary desktop automation tasks and mouse/keyboard actions are "
+                "handled by 'computer_control'. Please use 'computer_control' for "
+                "clicks, typing, hotkeys, scrolling, or screenshots."
+            )
 
         else:
             if action:
-                code = _ask_gemini_for_desktop_action(action)
-                return _execute_generated_code(code, player=player)
+                return (
+                    f"Unknown desktop action '{action}'. Note: Arbitrary desktop automation "
+                    "tasks and mouse/keyboard actions are handled by 'computer_control'."
+                )
             return "No action or task specified."
 
     except Exception as e:
@@ -491,7 +557,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "wallpaper | wallpaper_url | organize | clean | list | stats | task"
+                "description": "wallpaper | wallpaper_url | current_wallpaper | organize | clean | list | stats"
             },
             "path": {
                 "type": "STRING",
@@ -507,7 +573,7 @@ TOOL = {
             },
             "task": {
                 "type": "STRING",
-                "description": "Natural language desktop task"
+                "description": "Natural language desktop task (deprecated: use computer_control instead)"
             }
         },
         "required": [
