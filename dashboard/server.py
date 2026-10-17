@@ -124,6 +124,9 @@ def _ensure_network_access(port: int) -> None:
     Only invoked when dashboard_lan_enabled is True (opt-in).
     Without the flag, this function never executes netsh or ShellExecuteW.
     """
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return
+
     try:
         from memory.config_manager import get_dashboard_lan_enabled
         if not get_dashboard_lan_enabled():
@@ -131,7 +134,7 @@ def _ensure_network_access(port: int) -> None:
     except Exception:
         return
 
-    import sys, subprocess, os, tempfile, threading
+    import sys, subprocess
 
     # ── Windows ──────────────────────────────────────────────────────────────
     if sys.platform == "win32":
@@ -143,7 +146,7 @@ def _ensure_network_access(port: int) -> None:
             try:
                 r = subprocess.run(
                     ["netsh", "advfirewall", "firewall", "show", "rule", f"name={name}"],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, text=True, timeout=5, shell=False,
                 )
                 return r.returncode == 0 and "No rules match" not in r.stdout
             except Exception:
@@ -152,50 +155,37 @@ def _ensure_network_access(port: int) -> None:
         if _netsh_rule_exists(port_rule):
             return  # already fully configured
 
-        # Build a .bat file — only port rule restricted to LocalSubnet
-        bat_lines = [
-            "@echo off",
-            f'netsh advfirewall firewall add rule name="{port_rule}" protocol=TCP dir=in localport={port} action=allow remoteip=LocalSubnet'
+        # Try running netsh directly via argument list (shell=False, succeeds when already admin)
+        add_rule_args = [
+            "netsh", "advfirewall", "firewall", "add", "rule",
+            f"name={port_rule}", "protocol=TCP", "dir=in",
+            f"localport={port}", "action=allow", "remoteip=LocalSubnet"
         ]
-
-        bat_body = "\r\n".join(bat_lines) + "\r\n"
-        fd, bat_path = tempfile.mkstemp(suffix=".bat", prefix="jarvis_fw_")
-        try:
-            os.write(fd, bat_body.encode("mbcs"))   # Windows cmd.exe expects ANSI
-            os.close(fd)
-        except Exception:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-            return
-
-        # ── Try running directly (succeeds when already admin) ────────────────
         try:
             r = subprocess.run(
-                [bat_path], capture_output=True, timeout=8, shell=True
+                add_rule_args, capture_output=True, timeout=8, shell=False
             )
             if r.returncode == 0:
                 print(f"[Dashboard] Firewall configured for port {port} (LocalSubnet).")
-                try:
-                    os.unlink(bat_path)
-                except Exception:
-                    pass
                 return
         except Exception:
             pass
 
-        # ── ShellExecuteW: native UAC elevation (most reliable on Windows) ────
+        # ShellExecuteW: native UAC elevation directly with netsh (no .bat file)
         print("[Dashboard] One-time network setup required.")
         print("[Dashboard] >>> A Windows security dialog will appear — click 'Yes' <<<")
         try:
+            params = (
+                f'advfirewall firewall add rule name="{port_rule}" '
+                f'protocol=TCP dir=in localport={port} action=allow remoteip=LocalSubnet'
+            )
             ret = ctypes.windll.shell32.ShellExecuteW(
                 None,       # hwnd  (no parent window)
                 "runas",    # verb  (request elevation)
-                bat_path,   # file  (our .bat)
-                None,       # params
+                "netsh",    # file  (native netsh binary)
+                params,     # params
                 None,       # working dir
-                0,          # SW_HIDE (run without a visible cmd window)
+                0,          # SW_HIDE
             )
             if int(ret) > 32:
                 time.sleep(2)
@@ -206,14 +196,6 @@ def _ensure_network_access(port: int) -> None:
                 print("[Dashboard] Phone connections may fail until JARVIS is run as Administrator.")
         except Exception as e:
             print(f"[Dashboard] Firewall setup error: {e}")
-        finally:
-            def _cleanup(path: str) -> None:
-                time.sleep(5)
-                try:
-                    os.unlink(path)
-                except Exception:
-                    pass
-            threading.Thread(target=_cleanup, args=(bat_path,), daemon=True).start()
         return
 
     # ── macOS ─────────────────────────────────────────────────────────────────
@@ -454,7 +436,7 @@ class DashboardServer:
         self._device_sessions: dict[str, dict] = {}  # device_token → {"session_key": key, "expires_at": float}
         self._login_failures: dict[str, list[float]] = {}  # ip → list[failure_timestamp]
         self._blocked_ips: dict[str, float] = {}           # ip → blocked_until
-        self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
+        self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=25)
         self._uploads_dir                 = UPLOADS_DIR
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
@@ -822,9 +804,17 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_bytes()
-                    if len(data) > 32768:
-                        _log.warning(f"Dropped oversized phone audio frame ({len(data)} bytes > 32 KB)")
+                    if not data:
                         continue
+                    if len(data) > 8192:
+                        _log.warning(f"Dropped oversized phone audio frame ({len(data)} bytes > 8 KB)")
+                        continue
+                    # Head-drop: if queue is full, evict oldest chunk to make room for freshest audio
+                    if self._phone_audio_queue.full():
+                        try:
+                            self._phone_audio_queue.get_nowait()
+                        except (asyncio.QueueEmpty, asyncio.QueueFull):
+                            pass
                     try:
                         self._phone_audio_queue.put_nowait(
                             {"data": data, "mime_type": "audio/pcm"}
