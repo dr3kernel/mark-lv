@@ -48,11 +48,14 @@ class PluginRecord:
     settings: Optional[dict] = None   # optional PLUGIN_SETTINGS schema (config fields)
     behavior: Optional[str] = None    # None = the API's default (blocking)
     scheduling: Optional[str] = None  # None = the API's default (WHEN_IDLE)
+    timeout: float = 15.0
+    path: Optional[Path] = None
 
 
 class PluginRegistry:
     def __init__(self, plugins: dict[str, PluginRecord], logger: Callable[[str], None],
-                 notify: Callable[[str], None] | None = None):
+                 notify: Callable[[str], None] | None = None,
+                 plugins_dir: Path | None = None):
         self._plugins = plugins          # name -> PluginRecord, VALID entries only
         self._all_records: list[PluginRecord] = []   # valid + invalid, for UI listing
         self._logger = logger
@@ -61,6 +64,7 @@ class PluginRegistry:
         # the user has to know about are sent to it. Defaults to dropping them,
         # which keeps every existing single-sink caller working unchanged.
         self._notify = notify or (lambda _msg: None)
+        self._plugins_dir = Path(plugins_dir) if plugins_dir else Path("plugins")
 
     # -- called by main.py at LiveConnectConfig build time --
     def get_tool_declarations(self) -> list[dict]:
@@ -92,13 +96,41 @@ class PluginRegistry:
             return f"Plugin '{name}' is not available."
         if not get_plugin_enabled(name):
             return f"The '{name}' plugin is currently disabled."
-        try:
-            return _call_run(rec.run, parameters, player, session_memory) or "Done."
-        except Exception as e:
-            self._logger(f"Plugin '{name}' crashed during run(): {e}")
-            self._notify(f"Plugin '{name}' failed — see the console for details.")
-            _log.error(f"Plugin '{name}' crashed during run(): {e}", exc_info=True)
-            return f"Sir, the '{name}' plugin failed: {e}"
+
+        plugin_file = rec.path or (self._plugins_dir / rec.file)
+
+        # 1. SHA-256 cryptographic trust check
+        from core import plugin_trust
+        is_trusted, current_sha, trusted_sha = plugin_trust.verify_plugin_trust(name, plugin_file)
+        if not is_trusted:
+            return plugin_trust.request_trust_confirmation(
+                plugin_name=name,
+                file_path=plugin_file,
+                on_approved=lambda: self.run(name, parameters, player=player, session_memory=session_memory),
+            )
+
+        # 2. Subprocess execution in clean environment
+        from core import plugin_runner
+        res = plugin_runner.run_plugin_isolated(
+            plugin_path=plugin_file,
+            parameters=parameters,
+            plugins_dir=self._plugins_dir,
+            timeout=rec.timeout or 15.0,
+            player=player,
+            logger=self._logger,
+        )
+
+        if res.get("status") == "ok":
+            return res.get("result", "Done.")
+        else:
+            err = res.get("error", "Unknown error")
+            self._logger(f"Plugin '{name}' failed in sandbox: {err}")
+            self._notify(f"Plugin '{name}' failed in sandbox — see the console for details.")
+            _log.error(f"Plugin '{name}' failed in sandbox: {err}")
+            # Auto-disable faulty plugin
+            from memory.config_manager import save_plugin_enabled
+            save_plugin_enabled(name, False)
+            return f"Sir, the '{name}' plugin failed: {err}"
 
     # -- called by ui.py's settings tab to render per-plugin config forms --
     def settings_schemas(self) -> list[dict]:
@@ -154,33 +186,37 @@ def _call_run(run_fn, parameters, player, session_memory):
     return run_fn(parameters, **kwargs)
 
 
-def _validate(module, filename: str) -> PluginRecord:
+def _validate(module, filename: str, path: Optional[Path] = None) -> PluginRecord:
     """Returns a PluginRecord; .valid=False + .error set on any problem. Never raises."""
     plugin_meta = getattr(module, "PLUGIN", None)
     if not isinstance(plugin_meta, dict):
-        return PluginRecord(name=Path(filename).stem, file=filename,
+        return PluginRecord(name=Path(filename).stem, file=filename, path=path,
                              error="Missing PLUGIN dict constant.")
 
     name = plugin_meta.get("name")
     if not isinstance(name, str) or not _NAME_RE.match(name):
-        return PluginRecord(name=str(name or Path(filename).stem), file=filename,
+        return PluginRecord(name=str(name or Path(filename).stem), file=filename, path=path,
                              error="PLUGIN['name'] missing or not a valid identifier "
                                    "(letters/digits/underscore, must start with letter/underscore).")
 
     description = plugin_meta.get("description")
     if not isinstance(description, str) or not description.strip():
-        return PluginRecord(name=name, file=filename,
+        return PluginRecord(name=name, file=filename, path=path,
                              error="PLUGIN['description'] missing or empty.")
 
     parameters = plugin_meta.get("parameters", _DEFAULT_PARAMS)
     if not isinstance(parameters, dict) or parameters.get("type") != "OBJECT":
-        return PluginRecord(name=name, file=filename,
+        return PluginRecord(name=name, file=filename, path=path,
                              error="PLUGIN['parameters'] must be a dict with \"type\": \"OBJECT\".")
 
     run_fn = getattr(module, "run", None)
     if not callable(run_fn):
-        return PluginRecord(name=name, file=filename,
+        return PluginRecord(name=name, file=filename, path=path,
                              error="Missing callable run(parameters, ...) function.")
+
+    timeout = 15.0
+    if isinstance(plugin_meta, dict) and "timeout" in plugin_meta and isinstance(plugin_meta["timeout"], (int, float)):
+        timeout = max(0.5, float(plugin_meta["timeout"]))
 
     # Optional, self-describing settings schema (rendered by the settings UI).
     # A malformed schema is ignored, never fatal — the plugin still loads.
@@ -191,7 +227,8 @@ def _validate(module, filename: str) -> PluginRecord:
     return PluginRecord(name=name, description=description.strip(), parameters=parameters,
                          run=run_fn, file=filename, valid=True, error="", settings=settings,
                          behavior=_opt_upper(plugin_meta.get("behavior"), _BEHAVIORS),
-                         scheduling=_opt_upper(plugin_meta.get("scheduling"), _SCHEDULING))
+                         scheduling=_opt_upper(plugin_meta.get("scheduling"), _SCHEDULING),
+                         timeout=timeout, path=path)
 
 
 def _load_error(path: Path, plugins_dir: Path, exc: Exception) -> str:
@@ -230,6 +267,7 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
     file is skipped — they NEVER raise out of this function and never abort the scan
     of remaining files.
     """
+    plugins_dir = Path(plugins_dir)
     plugins_dir.mkdir(parents=True, exist_ok=True)
     valid: dict[str, PluginRecord] = {}
     all_records: list[PluginRecord] = []
@@ -239,6 +277,15 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
         if path.name.startswith("_"):
             continue
         try:
+            # Enforce path confinement
+            try:
+                path.resolve().relative_to(plugins_dir.resolve())
+            except ValueError:
+                rec = PluginRecord(name=path.stem, file=path.name, path=path,
+                                    error="Path traversal or symlink outside plugins directory.")
+                all_records.append(rec)
+                continue
+
             module_name = f"plugins.{path.stem}"
             spec = importlib.util.spec_from_file_location(module_name, path)
             if spec is None or spec.loader is None:
@@ -251,18 +298,18 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
                 sys.modules.pop(module_name, None)
                 raise
 
-            rec = _validate(module, path.name)
+            rec = _validate(module, path.name, path=path)
 
             if rec.valid and rec.name in core_tool_names:
-                rec = PluginRecord(name=rec.name, file=path.name,
+                rec = PluginRecord(name=rec.name, file=path.name, path=path,
                                     error=f"Name '{rec.name}' collides with a core tool — rejected.")
             elif rec.valid and rec.name in valid:
                 other = valid[rec.name].file
-                rec = PluginRecord(name=rec.name, file=path.name,
+                rec = PluginRecord(name=rec.name, file=path.name, path=path,
                                     error=f"Name '{rec.name}' already used by plugin '{other}' — rejected.")
 
         except Exception as e:
-            rec = PluginRecord(name=path.stem, file=path.name,
+            rec = PluginRecord(name=path.stem, file=path.name, path=path,
                                 error=_load_error(path, plugins_dir, e))
             _log.warning(f"Plugin '{path.name}' failed to load: {e}", exc_info=True)
 
@@ -274,7 +321,7 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
             logger(f"Plugin rejected: {path.name} — {rec.error}")
 
     notify = notify or (lambda _msg: None)
-    registry = PluginRegistry(valid, logger, notify)
+    registry = PluginRegistry(valid, logger, notify, plugins_dir=plugins_dir)
     registry._all_records = all_records
     rejected = len(all_records) - len(valid)
     logger(f"Plugin discovery complete: {len(valid)} active, "
