@@ -97,6 +97,9 @@ def classify_live_error(
     if "api key not valid" in s or code == 1007 or "1007" in full_text:
         return "bad_key"
 
+    # 1.5 GoAway signal from Gemini Live
+    if "goaway" in s or "go_away" in s or "go away" in s:
+        return "voluntary_reconnect"
 
     # 2. Resumption handle rejected
     # Avoid matching 'unhandled' from Python's ExceptionGroup ("unhandled errors in a TaskGroup").
