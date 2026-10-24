@@ -3,20 +3,58 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from core import task_manager
 
-try:
-    import pyautogui
-    pyautogui.FAILSAFE = True
-    pyautogui.PAUSE    = 0.06
-    _PYAUTOGUI = True
-except ImportError:
-    _PYAUTOGUI = False
+_PYAUTOGUI: bool | None = None
 
-try:
-    import pyperclip
-    _PYPERCLIP = True
-except ImportError:
-    _PYPERCLIP = False
+def _ensure_pyautogui() -> bool:
+    global _PYAUTOGUI
+    if "pyautogui" not in globals() or globals()["pyautogui"] is None:
+        try:
+            import pyautogui as _pag
+            _pag.FAILSAFE = True
+            _pag.PAUSE    = 0.06
+            globals()["pyautogui"] = _pag
+            if _PYAUTOGUI is None:
+                _PYAUTOGUI = True
+        except ImportError:
+            globals()["pyautogui"] = None
+            if _PYAUTOGUI is None:
+                _PYAUTOGUI = False
+    if _PYAUTOGUI is not None:
+        return _PYAUTOGUI
+    return globals().get("pyautogui") is not None
+
+_PYPERCLIP: bool | None = None
+
+def _ensure_pyperclip() -> bool:
+    global _PYPERCLIP
+    if "pyperclip" not in globals() or globals()["pyperclip"] is None:
+        try:
+            import pyperclip as _pc
+            globals()["pyperclip"] = _pc
+            if _PYPERCLIP is None:
+                _PYPERCLIP = True
+        except ImportError:
+            globals()["pyperclip"] = None
+            if _PYPERCLIP is None:
+                _PYPERCLIP = False
+    if _PYPERCLIP is not None:
+        return _PYPERCLIP
+    return globals().get("pyperclip") is not None
+
+def __getattr__(name: str):
+    if name == "_PYAUTOGUI":
+        return _ensure_pyautogui()
+    if name == "_PYPERCLIP":
+        return _ensure_pyperclip()
+    if name == "pyautogui":
+        _ensure_pyautogui()
+        return globals().get("pyautogui")
+    if name == "pyperclip":
+        _ensure_pyperclip()
+        return globals().get("pyperclip")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -34,36 +72,65 @@ def _get_os() -> str:
 
 
 def _require_pyautogui():
-    if not _PYAUTOGUI:
+    if not _ensure_pyautogui():
         raise RuntimeError("PyAutoGUI not installed. Run: pip install pyautogui")
 
 
 def _paste_text(text: str) -> None:
+    if task_manager.is_cancelled():
+        return
     _require_pyautogui()
 
     os_name = _get_os()
     paste_hotkey = ("command", "v") if os_name == "mac" else ("ctrl", "v")
 
-    if _PYPERCLIP:
+    if _ensure_pyperclip():
+        old_clip = None
+        try:
+            old_clip = pyperclip.paste()
+        except Exception:
+            pass
         pyperclip.copy(text)
         time.sleep(0.15)
+        if task_manager.is_cancelled():
+            if old_clip is not None:
+                try:
+                    pyperclip.copy(old_clip)
+                except Exception:
+                    pass
+            return
         pyautogui.hotkey(*paste_hotkey)
         time.sleep(0.1)
+        if old_clip is not None:
+            try:
+                pyperclip.copy(old_clip)
+            except Exception:
+                pass
     else:
-        pyautogui.write(text, interval=0.03)
+        for ch in text:
+            if task_manager.is_cancelled():
+                return
+            pyautogui.write(ch)
+            time.sleep(0.03)
 
 
 def _clear_and_paste(text: str) -> None:
+    if task_manager.is_cancelled():
+        return
     _require_pyautogui()
     os_name = _get_os()
     select_all = ("command", "a") if os_name == "mac" else ("ctrl", "a")
     pyautogui.hotkey(*select_all)
     time.sleep(0.1)
+    if task_manager.is_cancelled():
+        return
     pyautogui.press("delete")
     time.sleep(0.1)
     _paste_text(text)
 
 def _open_app(app_name: str) -> bool:
+    if task_manager.is_cancelled():
+        return False
     _require_pyautogui()
     os_name = _get_os()
 
@@ -71,8 +138,12 @@ def _open_app(app_name: str) -> bool:
         if os_name == "windows":
             pyautogui.press("win")
             time.sleep(0.5)
+            if task_manager.is_cancelled():
+                return False
             _paste_text(app_name)
             time.sleep(0.6)
+            if task_manager.is_cancelled():
+                return False
             pyautogui.press("enter")
             time.sleep(2.5)
             return True
@@ -280,36 +351,95 @@ def send_message(
 ) -> str:
     params       = parameters or {}
     receiver     = params.get("receiver", "").strip()
-    message_text = params.get("message_text", "").strip()
+    raw_text     = (params.get("message_text") or params.get("message") or "").strip()
     platform     = params.get("platform", "whatsapp").strip()
 
+    from core.text_quality import revise_text
+    message_text = revise_text(raw_text)
+
+    if task_manager.is_cancelled():
+        return "Action cancelled."
+
+    task = task_manager.get_active_task()
+    created_local_task = False
+    if task is None:
+        task = task_manager.create_task(name=f"send_message_{platform}", steps=["send_message"])
+        task.start()
+        created_local_task = True
+
     if not receiver:
+        if created_local_task and task:
+            task.complete("No recipient")
         return "Please specify a recipient."
     if not message_text:
+        if created_local_task and task:
+            task.complete("No content")
         return "Please specify the message content."
-    if not _PYAUTOGUI:
-        return "PyAutoGUI is not installed — cannot control the desktop."
+    if not _ensure_pyautogui():
+        return "Envio de mensagem via automação de desktop indisponível no celular."
 
-    preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
-    print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
-    if player:
-        player.write_log(f"[msg] {platform} → {receiver}")
+    def _execute_send() -> str:
+        preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
+        print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
+        if player:
+            player.write_log(f"[msg] {platform} → {receiver}")
 
-    try:
-        handler = _resolve_platform(platform)
-        result  = handler(receiver, message_text)
-    except Exception as e:
-        result = f"Could not send message: {e}"
+        try:
+            handler = _resolve_platform(platform)
+            result  = handler(receiver, message_text)
+        except Exception as e:
+            result = f"Could not send message: {e}"
 
-    # "NOT sent" contains "sent". The old test read that as a success and put a
-    # tick next to a message that never went.
-    lowered = result.lower()
-    ok = "sent" in lowered and "not sent" not in lowered
-    print(f"[SendMessage] {'✅' if ok else '❌'} {result}")
-    if player:
-        player.write_log(f"[msg] {result}")
+        # "NOT sent" contains "sent". The old test read that as a success and put a
+        # tick next to a message that never went.
+        lowered = result.lower()
+        ok = "sent" in lowered and "not sent" not in lowered
+        print(f"[SendMessage] {'✅' if ok else '❌'} {result}")
+        if player:
+            player.write_log(f"[msg] {result}")
 
-    return result
+        if ok:
+            from core import undo
+            undo.register_irreversible(
+                action_name="send_message",
+                target=f"{receiver} ({platform})",
+                message=message_text[:50],
+            )
+        if created_local_task and task:
+            if not ok or task_manager.is_cancelled():
+                task.cancel(result[:100])
+            else:
+                task.complete(result[:100])
+        return result
+
+    from core import confirm
+    conf_data = None
+    if "confirmed_receiver" in params or "confirmed_text" in params:
+        conf_data = {
+            "recipient": params.get("confirmed_receiver", ""),
+            "text": params.get("confirmed_text", ""),
+        }
+    elif params.get("confirmed") in (True, "true", "yes", "1") and (params.get("confirm_recipient") or params.get("confirm_text")):
+        conf_data = {
+            "recipient": params.get("confirm_recipient", ""),
+            "text": params.get("confirm_text", ""),
+        }
+
+    if conf_data and "text" in conf_data and conf_data["text"] == raw_text:
+        conf_data["text"] = message_text
+
+    return confirm.gate_external_action(
+        action_type="send_message",
+        details={
+            "recipient": receiver,
+            "text": message_text,
+            "platform": platform,
+            "title": f"Enviar mensagem para {receiver} via {platform}",
+            "detail": f"Destinatário: {receiver}\nTexto revisado: {message_text}",
+        },
+        run_fn=_execute_send,
+        explicit_confirmation=conf_data,
+    )
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────

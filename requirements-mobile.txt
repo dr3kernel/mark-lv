@@ -1,0 +1,37 @@
+# ── JARVIS Mobile Lite — Requisitos Mínimos (Termux / Android) ────────────────
+# Versão sem dependências de interface gráfica (PyQt6), automação desktop
+# (pyautogui, pywin32, pycaw, wmi, pywinauto) ou compiladores pesados.
+
+# ── Núcleo de IA e Conexão HTTP ──────────────────────────────────────────────
+google-genai==2.25.0
+requests==2.34.2
+beautifulsoup4==4.15.0
+
+# ── Servidor Remoto / Dashboard Web & PWA ────────────────────────────────────
+fastapi==0.143.0
+python-multipart==0.0.32
+qrcode==8.2
+
+# ── Busca e Mídia Web ─────────────────────────────────────────────────────────
+ddgs==9.16.0
+yt-dlp==2026.8.19
+youtube-transcript-api==1.2.4
+
+# ── Servidor ASGI Puro (sem uvloop / httptools C-extensions) ───────────────────
+uvicorn==0.54.0
+
+# ── Dependências com instalação específica no Termux (Android) ───────────────
+#
+# 1. numpy:
+#    NÃO instalar via pip (a compilação em C/C++ falha no clang do Termux).
+#    Instale previamente no terminal do Termux:
+#        pkg install python-numpy
+#
+# 2. cryptography:
+#    Instalação via pip exige toolchain completa de Rust e OpenSSL.
+#    Instale previamente no terminal do Termux:
+#        pkg install python-cryptography
+#
+# 3. Áudio (Microfone / Alto-falante):
+#    No celular, a captura e reprodução de voz ocorrem pelo navegador no Dashboard.
+#    'sounddevice' não é necessário para o modo headless.

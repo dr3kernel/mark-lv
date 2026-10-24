@@ -43,14 +43,20 @@ DEFAULT_CHORD = ("ctrl", "space")
 # Windows virtual-key codes for the names we accept.
 _VK = {
     "ctrl": 0x11, "shift": 0x10, "alt": 0x12,
-    "space": 0x20, "f8": 0x77, "f9": 0x78, "f10": 0x79,
+    "space": 0x20, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f12": 0x7B,
     "capslock": 0x14, "insert": 0x2D,
+    "escape": 0x1B, "esc": 0x1B,
+    "x": 0x58, "c": 0x43, "s": 0x53, "q": 0x51,
 }
 
 # Qt key sequence text for the same chord, used by the windowed fallback.
-_QT_NAME = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "space": "Space",
-            "f8": "F8", "f9": "F9", "f10": "F10",
-            "capslock": "CapsLock", "insert": "Ins"}
+_QT_NAME = {
+    "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "space": "Space",
+    "f8": "F8", "f9": "F9", "f10": "F10", "f12": "F12",
+    "capslock": "CapsLock", "insert": "Ins",
+    "escape": "Esc", "esc": "Esc",
+    "x": "X", "c": "C", "s": "S", "q": "Q",
+}
 
 _POLL_HZ = 30.0
 # A key has to be down this long before we call it speech. It stops a stray
@@ -171,3 +177,83 @@ class PushToTalk:
 
         self._set_held(False)
         self._scope = "window"
+
+
+DEFAULT_EMERGENCY_CHORD = ("ctrl", "shift", "x")
+
+
+class EmergencyStopHotkey:
+    """Listens for an emergency cancellation chord (e.g. Ctrl+Shift+X).
+    When pressed, calls `on_trigger()` immediately to halt tasks without AI.
+    """
+
+    def __init__(self, on_trigger: Callable[[], None], chord=DEFAULT_EMERGENCY_CHORD):
+        self._on_trigger = on_trigger
+        self._chord = tuple(chord)
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._scope = "window"
+
+    @property
+    def scope(self) -> str:
+        return self._scope
+
+    @property
+    def label(self) -> str:
+        return chord_label(self._chord)
+
+    def start(self) -> str:
+        self.stop()
+        self._stop.clear()
+        if _OS == "Windows" and self._can_poll():
+            self._scope = "global"
+            self._thread = threading.Thread(
+                target=self._poll_loop, name="emergency-stop-hotkey", daemon=True
+            )
+            self._thread.start()
+        else:
+            self._scope = "window"
+        return self._scope
+
+    def stop(self) -> None:
+        self._stop.set()
+        t, self._thread = self._thread, None
+        if t is not None and t.is_alive():
+            t.join(timeout=1.0)
+
+    def trigger(self) -> None:
+        """Triggered from window fallback or directly."""
+        try:
+            self._on_trigger()
+        except Exception:
+            pass
+
+    def _can_poll(self) -> bool:
+        try:
+            import ctypes
+            ctypes.windll.user32.GetAsyncKeyState
+            return all(k in _VK for k in self._chord)
+        except Exception:
+            return False
+
+    def _poll_loop(self) -> None:
+        import ctypes
+        user32 = ctypes.windll.user32
+        codes = [_VK[k] for k in self._chord]
+        period = 1.0 / _POLL_HZ
+        was_down = False
+
+        while not self._stop.is_set():
+            try:
+                down = all(user32.GetAsyncKeyState(c) & 0x8000 for c in codes)
+            except Exception:
+                break
+            if down and not was_down:
+                was_down = True
+                self.trigger()
+            elif not down:
+                was_down = False
+            self._stop.wait(period)
+
+        self._scope = "window"
+

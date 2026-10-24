@@ -11,11 +11,29 @@ import ast
 import time
 from datetime import datetime
 
-try:
-    import pyautogui
-    _PYAUTOGUI = True
-except ImportError:
-    _PYAUTOGUI = False
+pyautogui = None
+_PYAUTOGUI: bool | None = None
+
+def _ensure_pyautogui() -> bool:
+    global pyautogui, _PYAUTOGUI
+    if _PYAUTOGUI is not None:
+        return _PYAUTOGUI
+    try:
+        import pyautogui as _pag
+        pyautogui = _pag
+        _PYAUTOGUI = True
+    except ImportError:
+        pyautogui = None
+        _PYAUTOGUI = False
+    return _PYAUTOGUI
+
+def __getattr__(name: str):
+    if name == "_PYAUTOGUI":
+        return _ensure_pyautogui()
+    if name == "pyautogui":
+        _ensure_pyautogui()
+        return globals()["pyautogui"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
@@ -118,7 +136,7 @@ def _build_sandbox() -> dict:
         "os_path": os.path,  
     }
 
-    if _PYAUTOGUI:
+    if _ensure_pyautogui():
         sandbox["pyautogui"] = pyautogui
     return sandbox
 
@@ -484,6 +502,8 @@ def desktop_control(
         mode   : 'by_type' or 'by_date' for 'organize'
         task   : natural language description for AI-powered actions
     """
+    if _OS not in ("Windows", "Darwin", "Linux") or not _get_desktop().exists():
+        return "Controle de área de trabalho indisponível no celular."
     params = parameters or {}
     action = params.get("action", "").lower().strip()
     task   = params.get("task", "").strip()

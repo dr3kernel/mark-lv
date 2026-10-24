@@ -165,6 +165,41 @@ JSON:"""
             raise RateLimitError(str(e))
         raise
 
+
+def _safe_project_file_path(project_dir: Path, file_path: str | Path) -> Path:
+    """Validate that file_path resides strictly inside project_dir and return its resolved Path.
+
+    Prevents path traversal attacks (e.g., ../, absolute paths, escaping symlinks, or drive changes).
+    Raises ValueError or PermissionError if invalid or escaping project_dir.
+    """
+    raw_str = str(file_path or "").strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"Invalid file path: {file_path!r}")
+
+    path_obj = Path(raw_str)
+    # If path_obj is absolute, drive-scoped, or root-scoped, resolve directly; otherwise join with project_dir
+    if path_obj.is_absolute() or path_obj.drive or (sys.platform == "win32" and raw_str.startswith(("/", "\\"))):
+        resolved_file = path_obj.resolve()
+    else:
+        resolved_file = (project_dir / path_obj).resolve()
+
+    resolved_root = project_dir.resolve()
+
+    try:
+        resolved_file.relative_to(resolved_root)
+    except ValueError:
+        raise PermissionError(
+            f"Path traversal detected: '{file_path}' resolves outside project directory '{resolved_root}'"
+        )
+
+    if resolved_file == resolved_root:
+        raise PermissionError(
+            f"Target file path cannot be the project root directory itself: '{file_path}'"
+        )
+
+    return resolved_file
+
+
 def _write_file(
     file_info: dict,
     project_description: str,
@@ -176,6 +211,7 @@ def _write_file(
     model = _get_model(MODEL_WRITER)
 
     file_path = file_info["path"]
+    full_path = _safe_project_file_path(project_dir, file_path)
     file_desc = file_info.get("description", "")
     file_imports = file_info.get("imports", [])
 
@@ -237,7 +273,6 @@ Code for {file_path}:"""
         response = model.generate_content(prompt)
         code = _strip_fences(response.text)
 
-        full_path = project_dir / file_path
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(code, encoding="utf-8")
 
@@ -624,10 +659,10 @@ Rules:
 Fixed code for {fix_path}:"""
 
         try:
+            full_path = _safe_project_file_path(project_dir, fix_path)
             response = model.generate_content(prompt)
             fixed = _strip_fences(response.text)
 
-            full_path = project_dir / fix_path
             full_path.parent.mkdir(parents=True, exist_ok=True)
             full_path.write_text(fixed, encoding="utf-8")
 

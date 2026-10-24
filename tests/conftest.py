@@ -24,3 +24,13 @@ def isolate_config(monkeypatch, tmp_path):
     monkeypatch.setattr(config_manager, "CONFIG_FILE", fake_config_file)
     monkeypatch.setattr(config_manager, "CONFIG_DIR", tmp_path)
     yield fake_config_file
+
+
+
+@pytest.fixture(autouse=True)
+def isolate_task_persistence(monkeypatch, tmp_path):
+    """Ensure tests never read, write or delete the real data/active_task.json (or its .bak)."""
+    from core import task_persistence
+    fake_task_file = tmp_path / "data" / "active_task.json"
+    monkeypatch.setattr(task_persistence, "DEFAULT_TASK_FILE", fake_task_file)
+    yield fake_task_file

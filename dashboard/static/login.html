@@ -166,6 +166,10 @@
         });
         const d = await r.json();
         if (d.ok && d.token) {
+          const exp = Date.now() + 7 * 86400000;
+          localStorage.setItem('jarvis_key', d.key);
+          localStorage.setItem('jarvis_token', d.token);
+          localStorage.setItem('jarvis_token_exp', exp.toString());
           sessionStorage.setItem('jarvis_key', d.key);
           sessionStorage.setItem('jarvis_token', d.token);
           location.replace('/');
@@ -202,6 +206,10 @@
         shake(); return;
       }
       if (data.ok && data.token) {
+        const exp = Date.now() + 7 * 86400000;
+        localStorage.setItem('jarvis_key', key);
+        localStorage.setItem('jarvis_token', data.token);
+        localStorage.setItem('jarvis_token_exp', exp.toString());
         sessionStorage.setItem('jarvis_key', key);
         sessionStorage.setItem('jarvis_token', data.token);
         location.href = '/';

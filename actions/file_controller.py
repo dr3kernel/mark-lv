@@ -266,7 +266,7 @@ def create_folder(path: str, name: str = "") -> str:
         return f"Could not create folder: {e}"
 
 
-def delete_file(path: str, name: str = "") -> str:
+def delete_file(path: str, name: str = "", confirmed_target: str = "") -> str:
     try:
         base   = _resolve_path(path)
         target = (base / name) if name else base
@@ -284,11 +284,31 @@ def delete_file(path: str, name: str = "") -> str:
             return f"Protected directory, cannot delete: {target.name}"
 
         original = target.resolve()
-        result   = _safe_trash(target)
-        if result.startswith("Moved to Trash"):
-            push_undo(f"deleted {original.name}",
-                      lambda p=original: _restore_from_trash(p))
-        return result
+
+        def _do_delete() -> str:
+            result = _safe_trash(target)
+            if result.startswith("Moved to Trash"):
+                push_undo(
+                    f"deleted {original.name}",
+                    lambda p=original: _restore_from_trash(p),
+                    resource_type="file",
+                    resource_id=str(original),
+                    restore_info={"action": "delete", "target": str(original)},
+                )
+            return result
+
+        from core import confirm
+        conf_data = {"target": confirmed_target} if confirmed_target else None
+        return confirm.gate_external_action(
+            action_type="delete_data",
+            details={
+                "target": str(original),
+                "title": f"Apagar dados: {original.name}",
+                "detail": f"Confirmar exclusão de dados: {original}",
+            },
+            run_fn=_do_delete,
+            explicit_confirmation=conf_data,
+        )
 
     except PermissionError:
         return f"Permission denied: {path}"
@@ -318,7 +338,10 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         origin = src.resolve()
         shutil.move(str(src), str(dst))
         push_undo(f"moved {origin.name} to {dst.parent.name}/",
-                  _undo_move(origin, dst.resolve()))
+                  _undo_move(origin, dst.resolve()),
+                  resource_type="file",
+                  resource_id=str(dst.resolve()),
+                  restore_info={"action": "move", "from": str(origin), "to": str(dst.resolve())})
         return f"Moved: {src.name} → {dst.parent.name}/"
 
     except Exception as e:
@@ -672,7 +695,8 @@ def file_controller(
             return create_folder(path, name=name)
 
         elif action == "delete":
-            return delete_file(path, name=name)
+            conf_t = params.get("confirmed_target") or params.get("confirm_target", "")
+            return delete_file(path, name=name, confirmed_target=conf_t)
 
         elif action == "move":
             return move_file(path, name=name, destination=params.get("destination", ""))
@@ -716,6 +740,9 @@ def file_controller(
         elif action == "info":
             return get_file_info(path, name=name)
 
+        elif not action and "count" in params:
+            return "Counting numbers aloud is a direct speech response: speak the numbers directly without calling file tools."
+
         else:
             return f"Unknown action: '{action}'"
 
@@ -726,7 +753,7 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage.",
+    "description": "Manages files and folders on disk: list, create, delete, move, copy, rename, read, write, find, disk usage. NEVER call this tool for counting numbers out loud, reciting, or general spoken requests.",
     "parameters": {
         "type": "OBJECT",
         "properties": {

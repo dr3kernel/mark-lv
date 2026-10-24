@@ -9,29 +9,92 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import quote_plus
 
-try:
-    import pyautogui
-    _PYAUTOGUI = True
-except ImportError:
-    _PYAUTOGUI = False
+pyautogui = None
+_PYAUTOGUI: bool | None = None
 
-try:
-    import numpy as np
-    _NUMPY = True
-except ImportError:
-    _NUMPY = False
+def _ensure_pyautogui() -> bool:
+    global pyautogui, _PYAUTOGUI
+    if _PYAUTOGUI is not None:
+        return _PYAUTOGUI
+    try:
+        import pyautogui as _pag
+        pyautogui = _pag
+        _PYAUTOGUI = True
+    except ImportError:
+        pyautogui = None
+        _PYAUTOGUI = False
+    return _PYAUTOGUI
 
-try:
-    import requests
-    _REQUESTS_OK = True
-except ImportError:
-    _REQUESTS_OK = False
+np = None
+_NUMPY: bool | None = None
 
-try:
-    from youtube_transcript_api import YouTubeTranscriptApi
-    _TRANSCRIPT_OK = True
-except ImportError:
-    _TRANSCRIPT_OK = False
+def _ensure_numpy() -> bool:
+    global np, _NUMPY
+    if _NUMPY is not None:
+        return _NUMPY
+    try:
+        import numpy as _np
+        np = _np
+        _NUMPY = True
+    except ImportError:
+        np = None
+        _NUMPY = False
+    return _NUMPY
+
+requests = None
+_REQUESTS_OK: bool | None = None
+
+def _ensure_requests() -> bool:
+    global requests, _REQUESTS_OK
+    if _REQUESTS_OK is not None:
+        return _REQUESTS_OK
+    try:
+        import requests as _req
+        requests = _req
+        _REQUESTS_OK = True
+    except ImportError:
+        requests = None
+        _REQUESTS_OK = False
+    return _REQUESTS_OK
+
+YouTubeTranscriptApi = None
+_TRANSCRIPT_OK: bool | None = None
+
+def _ensure_transcript() -> bool:
+    global YouTubeTranscriptApi, _TRANSCRIPT_OK
+    if _TRANSCRIPT_OK is not None:
+        return _TRANSCRIPT_OK
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi as _yta
+        YouTubeTranscriptApi = _yta
+        _TRANSCRIPT_OK = True
+    except ImportError:
+        YouTubeTranscriptApi = None
+        _TRANSCRIPT_OK = False
+    return _TRANSCRIPT_OK
+
+def __getattr__(name: str):
+    if name == "_PYAUTOGUI":
+        return _ensure_pyautogui()
+    if name == "pyautogui":
+        _ensure_pyautogui()
+        return globals()["pyautogui"]
+    if name == "_NUMPY":
+        return _ensure_numpy()
+    if name == "np":
+        _ensure_numpy()
+        return globals()["np"]
+    if name == "_REQUESTS_OK":
+        return _ensure_requests()
+    if name == "requests":
+        _ensure_requests()
+        return globals()["requests"]
+    if name == "_TRANSCRIPT_OK":
+        return _ensure_transcript()
+    if name == "YouTubeTranscriptApi":
+        _ensure_transcript()
+        return globals()["YouTubeTranscriptApi"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from config import get_os, is_windows, is_mac, is_linux
 
@@ -75,7 +138,7 @@ def _open_url(url: str) -> None:
 
 def _scrape_first_video_url(query: str) -> str | None:
 
-    if not _REQUESTS_OK:
+    if not _ensure_requests():
         return None
 
     search_url = (
@@ -134,7 +197,7 @@ def _ask_for_url(prompt_text: str = "YouTube video URL:") -> str | None:
 
 
 def _get_transcript(video_id: str) -> str | None:
-    if not _TRANSCRIPT_OK:
+    if not _ensure_transcript():
         return None
     try:
         transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
@@ -223,7 +286,7 @@ def _save_summary(content: str, video_url: str) -> str:
 
 
 def _scrape_video_info(video_id: str) -> dict:
-    if not _REQUESTS_OK:
+    if not _ensure_requests():
         return {}
     url = f"https://www.youtube.com/watch?v={video_id}"
     try:
@@ -256,7 +319,7 @@ def _scrape_video_info(video_id: str) -> dict:
 
 
 def _scrape_trending(region: str = "TR", max_results: int = 8) -> list[dict]:
-    if not _REQUESTS_OK:
+    if not _ensure_requests():
         return []
     url = f"https://www.youtube.com/feed/trending?gl={region.upper()}"
     try:
@@ -309,7 +372,7 @@ def _handle_play(parameters: dict, player) -> str:
 
 
 def _handle_summarize(parameters: dict, player, speak) -> str:
-    if not _TRANSCRIPT_OK:
+    if not _ensure_transcript():
         return "youtube-transcript-api is not installed. Run: pip install youtube-transcript-api"
 
     url = _ask_for_url("Please paste the YouTube video URL:")

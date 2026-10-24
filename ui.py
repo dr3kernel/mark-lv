@@ -34,7 +34,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
     QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut,
+    QIcon, QPen, QPixmap, QRadialGradient, QShortcut,
 )
 # Video playback for the HUD. Part of PyQt6, so it costs no new dependency —
 # but the multimedia plugins are a separate piece of the Qt install and can be
@@ -51,7 +51,7 @@ except Exception as _e:            # noqa: BLE001 - reported, never fatal
 
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+    QMainWindow, QMenu, QPushButton, QScrollArea, QSizePolicy, QSplitter, QSystemTrayIcon,
     QGraphicsScene, QGraphicsView,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
 )
@@ -402,6 +402,13 @@ class _SysMetrics:
 
 _metrics = _SysMetrics()
 
+_WAVEFORM_N = 36
+_WAVEFORM_BW = 8
+_WAVEFORM_ENV = tuple(
+    (1.0 - abs(i - (_WAVEFORM_N - 1) / 2.0) / ((_WAVEFORM_N - 1) / 2.0)) ** 0.7
+    for i in range(_WAVEFORM_N)
+)
+
 class HudCanvas(QWidget):
     def __init__(self, face_path: str, assistant_name: str = "J.A.R.V.I.S", parent=None):
         super().__init__(parent)
@@ -453,6 +460,12 @@ class HudCanvas(QWidget):
         # Repaint throttle counter (idle frames drop to ~20 Hz — see _step()).
         self._paint_tick = 0
 
+        # Cached text font, layout rect, and reusable waveform rect (Proposals 2 & 3)
+        self._status_font = QFont("Courier New", 11, QFont.Weight.Bold)
+        self._status_rect = QRectF(0.0, 0.0, 0.0, 0.0)
+        self._status_rect_key: tuple[int, float] | None = None
+        self._wave_rect = QRectF(0.0, 0.0, float(_WAVEFORM_BW - 1), 0.0)
+
         # Live audio reactivity: _live_amp is written from the audio threads
         # (0.0–1.0), _amp_disp is the smoothed value the paint code reads.
         self._live_amp  = 0.0
@@ -461,6 +474,8 @@ class HudCanvas(QWidget):
         # push_visemes(). None means "no schedule; use the plain level".
         self._visemes = None
         self._vis_i = None        # first schedule frame not yet handed to the mouth
+        self._vis_lock = threading.Lock()
+        self._vis_cleared_at = -1.0
         self._base_scale = 1.0    # slow "breathing" target; amp is added per-frame
         self._base_halo  = 55.0
 
@@ -504,30 +519,43 @@ class HudCanvas(QWidget):
             hop = max(1e-3, float(hop))
             at = float(at)
             new = list(frames)
-            cur = self._visemes
-            if cur is not None:
-                old, t0, ohop = cur
-                if abs(ohop - hop) < 1e-6:
-                    # Where in the existing timeline does this batch land?
-                    i = int(round((at - t0) / hop))
-                    if 0 <= i <= len(old) + 1:
-                        # Continues (or slightly overlaps) what is already
-                        # queued: extend rather than restart. Drop whatever has
-                        # already been played so the list cannot grow without
-                        # bound over a long reply.
-                        merged = old[:i] + new
-                        played = int((time.time() - t0) / hop) - 2
-                        if played > 60:
-                            merged = merged[played:]
-                            t0 += played * hop
-                            if self._vis_i is not None:
-                                self._vis_i = max(0, self._vis_i - played)
-                        self._visemes = (merged, t0, hop)
-                        return
-            self._visemes = (new, at, hop)
-            self._vis_i = None
+            with self._vis_lock:
+                if at < self._vis_cleared_at:
+                    return
+                cur = self._visemes
+                if cur is not None:
+                    old, t0, ohop = cur
+                    if abs(ohop - hop) < 1e-6:
+                        # Where in the existing timeline does this batch land?
+                        i = int(round((at - t0) / hop))
+                        if 0 <= i <= len(old) + 1:
+                            # Continues (or slightly overlaps) what is already
+                            # queued: extend rather than restart. Drop whatever has
+                            # already been played so the list cannot grow without
+                            # bound over a long reply.
+                            merged = old[:i] + new
+                            played = int((time.time() - t0) / hop) - 2
+                            new_vis_i = self._vis_i
+                            if played > 60:
+                                merged = merged[played:]
+                                t0 += played * hop
+                                if new_vis_i is not None:
+                                    new_vis_i = max(0, new_vis_i - played)
+                            self._vis_i = new_vis_i
+                            self._visemes = (merged, t0, hop)
+                            return
+                self._visemes = (new, at, hop)
+                self._vis_i = None
         except Exception:
             pass
+
+    def clear_visemes(self) -> None:
+        """Thread-safe: discard any queued viseme schedule and reset consumption index."""
+        with self._vis_lock:
+            self._visemes = None
+            self._vis_i = None
+            self._live_amp = 0.0
+            self._vis_cleared_at = time.time()
 
     def set_audio_level(self, level: float) -> None:
         """Thread-safe entry point for the audio threads. Stores the louder of
@@ -545,11 +573,11 @@ class HudCanvas(QWidget):
             self._live_amp = lv
 
     def _make_grid(self, W: int, H: int) -> QPixmap:
-        """Pre-render the static grid-dot background into a transparent pixmap so
-        paintEvent can blit it once per frame instead of running a nested
-        drawPoint() loop across the whole widget every 16 ms."""
+        """Pre-render the static background with grid dots into an opaque pixmap so
+        paintEvent can blit the canvas surface in a single fast opaque operation,
+        eliminating separate background fills and transparent alpha blending."""
         pm = QPixmap(max(1, W), max(1, H))
-        pm.fill(Qt.GlobalColor.transparent)
+        pm.fill(qcol(C.BG))
         gp = QPainter(pm)
         gp.setPen(QPen(qcol(C.PRI_GHO), 1))
         for x in range(0, W, 48):
@@ -568,28 +596,31 @@ class HudCanvas(QWidget):
         # level the audio threads pushed in.
         v_open = v_wide = v_level = None
         v_seq = None
-        sched = self._visemes
-        if sched is not None:
-            frames, t0, hop = sched
-            i = int((now - t0) / hop)
-            if 0 <= i < len(frames):
-                # Hand over *every* frame since the last tick, not just the one
-                # under the cursor. This timer runs at 60 Hz but the paint is
-                # throttled and the machine may be busy, so a tick can span two
-                # or three 20 ms frames — and a consonant closure is only two
-                # frames long. Sampling one and discarding the rest is how the
-                # closures between words went missing.
-                j = self._vis_i if self._vis_i is not None else i
-                v_seq = frames[max(0, j):i + 1]
-                self._vis_i = max(j, i + 1)
-                v_level, v_open, v_wide = frames[i]
-                if v_seq:
-                    peak = max(f[0] for f in v_seq)
-                    if peak > self._live_amp:
-                        self._live_amp = peak
-            elif i >= len(frames):
-                self._visemes = None        # schedule spent
-                self._vis_i = None
+        v_sched_hop = 0.02
+        with self._vis_lock:
+            sched = self._visemes
+            if sched is not None:
+                frames, t0, hop = sched
+                v_sched_hop = hop
+                i = int((now - t0) / hop)
+                if 0 <= i < len(frames):
+                    # Hand over *every* frame since the last tick, not just the one
+                    # under the cursor. This timer runs at 60 Hz but the paint is
+                    # throttled and the machine may be busy, so a tick can span two
+                    # or three 20 ms frames — and a consonant closure is only two
+                    # frames long. Sampling one and discarding the rest is how the
+                    # closures between words went missing.
+                    j = self._vis_i if self._vis_i is not None else i
+                    v_seq = frames[max(0, j):i + 1]
+                    self._vis_i = max(j, i + 1)
+                    v_level, v_open, v_wide = frames[i]
+                    if v_seq:
+                        peak = max(f[0] for f in v_seq)
+                        if peak > self._live_amp:
+                            self._live_amp = peak
+                elif i >= len(frames):
+                    self._visemes = None        # schedule spent
+                    self._vis_i = None
 
         # Audio threads push peaks into _live_amp; decay it toward silence so
         # gaps between chunks fade out instead of freezing, then smooth it.
@@ -611,7 +642,7 @@ class HudCanvas(QWidget):
                               muted=self.muted, state=self.state,
                               v_open=v_open, v_wide=v_wide or 0.0,
                               v_level=v_level, v_seq=v_seq,
-                              v_hop=(sched[2] if sched is not None else 0.02))
+                              v_hop=v_sched_hop)
         else:
             # Fallback core: slow "breathing" base target, lifted by the level.
             if now - self._last_t > (0.12 if self.speaking else 0.5):
@@ -844,15 +875,14 @@ class HudCanvas(QWidget):
         if not p.isActive():      # device not ready (e.g. 0-size during layout) — skip cleanly
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), qcol(C.BG))
 
         W, H = self.width(), self.height()
         cx, cy = W / 2, H / 2
         fw = min(W, H)
 
-        # grid dots — blitted from a cached layer; rebuilt only when the size
-        # or the theme's ghost colour changes (so live re-theming still works).
-        _gkey = (W, H, C.PRI_GHO)
+        # Opaque background + grid dots — blitted from a single cached layer;
+        # rebuilt only when size, background or ghost colour change.
+        _gkey = (W, H, C.BG, C.PRI_GHO)
         if self._grid_cache is None or self._grid_key != _gkey:
             self._grid_cache = self._make_grid(W, H)
             self._grid_key   = _gkey
@@ -913,32 +943,52 @@ class HudCanvas(QWidget):
             txt, col = f"{sym}  {self.state}", qcol(C.PRI)
 
         p.setPen(QPen(col, 1))
-        p.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
-        p.drawText(QRectF(0, sy, W, 26), Qt.AlignmentFlag.AlignCenter, txt)
+        if self._status_rect_key != (W, sy):
+            self._status_rect.setRect(0.0, sy, float(W), 26.0)
+            self._status_rect_key = (W, sy)
+        p.setFont(self._status_font)
+        p.drawText(self._status_rect, Qt.AlignmentFlag.AlignCenter, txt)
 
         # waveform — reacts to the real audio level (mic while listening,
         # JARVIS's own voice while speaking). Falls back to a gentle idle
         # ripple when there's no sound. _amp_disp is the smoothed 0–1 level.
         wy = sy + 30
-        N, bw = 36, 8
+        N = _WAVEFORM_N
+        bw = _WAVEFORM_BW
+        bw_m1 = bw - 1
         wx0 = (W - N * bw) / 2
         amp = self._amp_disp
-        mid = (N - 1) / 2.0
-        for i in range(N):
-            if self.muted:
-                hgt, cl = 2, qcol(C.MUTED_C)
+        wave_rect = self._wave_rect
+
+        if self.muted:
+            col_muted = qcol(C.MUTED_C)
+            for i in range(N):
+                wave_rect.setRect(wx0 + i * bw, wy + 18, bw_m1, 2)
+                p.fillRect(wave_rect, col_muted)
+        else:
+            if amp > 0.05:
+                col_pri = qcol(C.PRI)
+                col_dim = qcol(C.PRI_DIM)
             else:
-                env     = (1.0 - abs(i - mid) / mid) ** 0.7      # center-weighted hump
-                shimmer = 0.55 + 0.45 * math.sin(self._tick * 0.18 + i * 0.7)
-                idle    = 3.0 + 2.0 * math.sin(self._tick * 0.09 + i * 0.6)
-                hgt     = int(max(2, min(24, idle + amp * 22.0 * env * shimmer)))
+                col_border = qcol(C.BORDER_B)
+            _tick = self._tick
+            _sin = math.sin
+            for i in range(N):
+                shimmer = 0.55 + 0.45 * _sin(_tick * 0.18 + i * 0.7)
+                idle    = 3.0 + 2.0 * _sin(_tick * 0.09 + i * 0.6)
+                hgt     = int(max(2, min(24, idle + amp * 22.0 * _WAVEFORM_ENV[i] * shimmer)))
                 if amp > 0.05:
-                    cl = qcol(C.PRI) if hgt > 12 else qcol(C.PRI_DIM)
+                    cl = col_pri if hgt > 12 else col_dim
                 else:
-                    cl = qcol(C.BORDER_B)
-            p.fillRect(QRectF(wx0 + i * bw, wy + 20 - hgt, bw - 1, hgt), cl)
+                    cl = col_border
+                wave_rect.setRect(wx0 + i * bw, wy + 20 - hgt, bw_m1, hgt)
+                p.fillRect(wave_rect, cl)
 
         p.end()   # end deterministically so the backing store never flushes an active painter
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._status_rect_key = None
 
 class MetricBar(QWidget):
 
@@ -3262,6 +3312,8 @@ class MainWindow(QMainWindow):
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
         sc_intr.activated.connect(self._do_interrupt)
+        self._tray_icon = None
+        self._init_system_tray()
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -3979,6 +4031,31 @@ class MainWindow(QMainWindow):
         self._ctrl_btn.clicked.connect(self._toggle_controls)
         lay.addSpacing(4)
         lay.addWidget(self._ctrl_btn)
+        lay.addSpacing(6)
+        self._stop_btn = QPushButton("🛑")
+        self._stop_btn.setFixedSize(26, 26)
+        self._stop_btn.setFont(QFont("Courier New", 11))
+        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stop_btn.setToolTip("EMERGÊNCIA: Parar / Cancelar tudo imediatamente (sem IA)")
+        self._stop_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: #ff3344;
+                border: 1px solid #aa2233; border-radius: 4px;
+            }}
+            QPushButton:hover {{ background: #55111b; border-color: #ff4455; color: #ff6677; }}
+        """)
+        self._stop_btn.clicked.connect(self._trigger_emergency_stop)
+        lay.addWidget(self._stop_btn)
+        lay.addSpacing(6)
+
+        self._clap_btn = QPushButton("👏")
+        self._clap_btn.setFixedSize(26, 26)
+        self._clap_btn.setFont(QFont("Courier New", 11))
+        self._clap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clap_active = True
+        self._update_clap_btn_style()
+        self._clap_btn.clicked.connect(self._toggle_clap_from_ui)
+        lay.addWidget(self._clap_btn)
         lay.addStretch()
 
         mid = QVBoxLayout(); mid.setSpacing(1)
@@ -5586,6 +5663,122 @@ class MainWindow(QMainWindow):
         self._assistant_name = _read_full_config().get("assistant_name", "JARVIS") or "JARVIS"
         self._log.append_log(f"SYS: Initialised. OS={os_name.upper()}. {self._assistant_name} online.")
 
+    def _trigger_emergency_stop(self):
+        try:
+            from core import task_manager
+            task_manager.stop_all(reason="Botão da interface 🛑")
+            self._log.append_log("SYS: Parada de emergência ativada pelo botão da interface.")
+        except Exception as e:
+            print(f"[UI] Emergency stop error: {e}")
+
+    def _update_clap_btn_style(self):
+        if not hasattr(self, "_clap_btn"):
+            return
+        if getattr(self, "_clap_active", True):
+            self._clap_btn.setStyleSheet("""
+                QPushButton {
+                    background: #011b24; color: #00ffaa;
+                    border: 1px solid #00bb77; border-radius: 4px;
+                }
+                QPushButton:hover { background: #022a38; border-color: #00ffaa; }
+            """)
+            self._clap_btn.setToolTip("Detecção de Palmas: Ativa — Clique para desativar")
+        else:
+            self._clap_btn.setStyleSheet("""
+                QPushButton {
+                    background: transparent; color: #557788;
+                    border: 1px solid #224455; border-radius: 4px;
+                }
+                QPushButton:hover { background: #112233; color: #88aacc; }
+            """)
+            self._clap_btn.setToolTip("Detecção de Palmas: Inativa — Clique para ativar")
+
+    def _toggle_clap_from_ui(self):
+        cb = getattr(self, "on_clap_toggle", None)
+        if cb:
+            try:
+                cb()
+            except Exception as e:
+                print(f"[UI] on_clap_toggle error: {e}")
+        else:
+            self._clap_active = not getattr(self, "_clap_active", True)
+            self._update_clap_btn_style()
+
+    def set_clap_status(self, enabled: bool, healthy: bool = True):
+        self._clap_active = enabled
+        self._update_clap_btn_style()
+        self._update_tray_icon()
+
+    def _init_system_tray(self):
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            self._tray_icon = QSystemTrayIcon(self)
+            self._update_tray_icon()
+
+            menu = QMenu(self)
+            show_act = menu.addAction("Mostrar JARVIS")
+            show_act.triggered.connect(self.restore_window)
+
+            clap_act = menu.addAction("Alternar Detecção de Palmas")
+            clap_act.triggered.connect(self._toggle_clap_from_ui)
+
+            menu.addSeparator()
+            exit_act = menu.addAction("Sair")
+            exit_act.triggered.connect(QApplication.instance().quit)
+
+            self._tray_icon.setContextMenu(menu)
+            self._tray_icon.activated.connect(self._on_tray_activated)
+            self._tray_icon.show()
+        except Exception as e:
+            print(f"[UI] Tray icon init error: {e}")
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.restore_window()
+
+    def _update_tray_icon(self):
+        if not getattr(self, "_tray_icon", None):
+            return
+        try:
+            active = getattr(self, "_clap_active", True)
+            status_text = "Ativa" if active else "Inativa"
+            self._tray_icon.setToolTip(f"JARVIS — Detecção de Palmas: {status_text}")
+
+            pix = QPixmap(24, 24)
+            pix.fill(QColor(0, 0, 0, 0))
+            painter = QPainter(pix)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if active:
+                painter.setBrush(QBrush(QColor("#00ffaa")))
+                painter.setPen(QPen(QColor("#008855"), 1.5))
+            else:
+                painter.setBrush(QBrush(QColor("#556677")))
+                painter.setPen(QPen(QColor("#223344"), 1.5))
+            painter.drawEllipse(3, 3, 18, 18)
+            painter.end()
+            self._tray_icon.setIcon(QIcon(pix))
+        except Exception as e:
+            print(f"[UI] Tray icon update error: {e}")
+
+    def restore_window(self):
+        """Restore window from minimized/hidden state and bring to foreground."""
+        try:
+            if self.isMinimized() or not self.isVisible():
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+                self.showNormal()
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            if sys.platform == "win32":
+                import ctypes
+                user32 = ctypes.windll.user32
+                hwnd = int(self.winId())
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+        except Exception as e:
+            print(f"[UI] restore_window error: {e}")
+
 
 class _RootShim:
     def __init__(self, app: QApplication):
@@ -5603,6 +5796,21 @@ class JarvisUI:
         self._win = MainWindow(face_path)
         self.root = _RootShim(self._app)
         self._win.show()
+
+    @property
+    def on_clap_toggle(self):
+        return getattr(self._win, "on_clap_toggle", None)
+
+    @on_clap_toggle.setter
+    def on_clap_toggle(self, cb):
+        self._win.on_clap_toggle = cb
+
+    def set_clap_status(self, enabled: bool, healthy: bool = True):
+        self._win.set_clap_status(enabled, healthy)
+
+    def restore_window(self):
+        if hasattr(self, "_win") and self._win:
+            self._win.restore_window()
 
     @property
     def muted(self) -> bool:
@@ -5748,6 +5956,13 @@ class JarvisUI:
         except Exception:
             pass
 
+    def clear_visemes(self) -> None:
+        """Thread-safe: immediately clear queued visemes and reset consumption index."""
+        try:
+            self._win.hud.clear_visemes()
+        except Exception:
+            pass
+
     def notify_phone_connected(self) -> None:
         self._win.notify_phone_connected()
 
@@ -5847,3 +6062,8 @@ class JarvisUI:
     def stop_speaking(self):
         if not self.muted:
             self.set_state("LISTENING")
+
+    def trigger_emergency_stop(self):
+        """Trigger emergency stop across all active tasks."""
+        if hasattr(self, "_win") and self._win:
+            self._win._trigger_emergency_stop()

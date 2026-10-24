@@ -23,8 +23,12 @@ from typing import Optional
 SENSITIVE_PATTERNS = [
     # Google API Key: AIza followed by 35 chars
     (re.compile(r"AIza[0-9A-Za-z_-]{35}"), "AIza[REDACTED]"),
+    # Google API Key: new AQ. format
+    (re.compile(r"AQ\.[0-9A-Za-z_-]{30,}"), "AQ.[REDACTED]"),
     # Bearer tokens
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [REDACTED]"),
+    # key=... or key: ... or api_key=... or gemini_api_key=...
+    (re.compile(r"(?i)\b((?:gemini_?api_?key|api_?key|key)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
     # token=... or token: ...
     (re.compile(r"(?i)\b(token[\"']?\s*[:=]\s*[\"']?)[^\s\"',;&]+([\"']?)"), r"\1[REDACTED]\2"),
     # pin=... or pin: ...
@@ -46,6 +50,8 @@ SENSITIVE_PATTERNS = [
 
 def mask_sensitive(text: str) -> str:
     """Mask sensitive tokens, keys, and pins from a string."""
+    if text is None:
+        return ""
     if not isinstance(text, str):
         text = str(text)
     for pattern, replacement in SENSITIVE_PATTERNS:

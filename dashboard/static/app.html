@@ -4,6 +4,11 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>JARVIS Dashboard</title>
+  <link rel="manifest" href="/manifest.json">
+  <meta name="theme-color" content="#07090f">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
   <script src="/static/crypto.js"></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -41,6 +46,10 @@
     .pill.on { background: var(--gdim); border-color: rgba(34,197,94,0.3); color: var(--green); }
     .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); transition: background 0.3s; }
     .pill.on .dot { background: var(--green); animation: blink 2s infinite; }
+    .pill.reconnecting { background: rgba(234,179,8,0.14); border-color: rgba(234,179,8,0.35); color: #eab308; }
+    .pill.reconnecting .dot { background: #eab308; animation: blink 1s infinite; }
+    .pill.offline { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); color: #ef4444; }
+    .pill.offline .dot { background: #ef4444; animation: none; }
     @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.4} }
     .spacer { flex: 1; }
     .enc-badge {
@@ -153,18 +162,54 @@
   </footer>
 
   <script>
-    // ── Auth — bearer token ───────────────────────────────────────────────────
-    const _authToken  = sessionStorage.getItem('jarvis_token');
-    const _sessionKey = sessionStorage.getItem('jarvis_key');
+    // ── Service Worker Registration (PWA) ──────────────────────────────────
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js', { scope: '/' })
+          .catch(err => console.debug('[PWA] SW register error:', err));
+      });
+    }
+
+    // ── Auth — bearer token with localStorage & expiry (7 days) ─────────────
+    const _SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+    let _authToken  = localStorage.getItem('jarvis_token') || sessionStorage.getItem('jarvis_token');
+    let _sessionKey = localStorage.getItem('jarvis_key') || sessionStorage.getItem('jarvis_key');
+    let _tokenExp   = parseInt(localStorage.getItem('jarvis_token_exp') || '0', 10);
+
+    function _clearAuth() {
+      localStorage.removeItem('jarvis_token');
+      localStorage.removeItem('jarvis_key');
+      localStorage.removeItem('jarvis_token_exp');
+      sessionStorage.removeItem('jarvis_token');
+      sessionStorage.removeItem('jarvis_key');
+    }
+
+    // Check expiry
+    if (_authToken && _tokenExp && Date.now() > _tokenExp) {
+      _clearAuth();
+      _authToken = null;
+    }
 
     if (!_authToken) {
       location.replace('/login');
+    } else {
+      // Refresh persistent storage
+      const exp = Date.now() + _SESSION_TTL_MS;
+      localStorage.setItem('jarvis_token', _authToken);
+      localStorage.setItem('jarvis_token_exp', exp.toString());
+      if (_sessionKey) localStorage.setItem('jarvis_key', _sessionKey);
     }
 
     function _authHeader() { return { 'Authorization': `Bearer ${_authToken}` }; }
     function _authFetch(url, opts = {}) {
       opts.headers = Object.assign({}, opts.headers, _authHeader());
-      return fetch(url, opts);
+      return fetch(url, opts).then(res => {
+        if (res.status === 401) {
+          _clearAuth();
+          location.replace('/login');
+        }
+        return res;
+      });
     }
 
     // ── AES-256-CBC encryption (CryptoJS) ────────────────────────────────────
@@ -200,27 +245,200 @@
     if (_encReady) { encBadge.className = 'enc-badge on'; }
     else           { encBadge.className = 'enc-badge off'; encBadge.textContent = 'NO ENC'; }
 
-    // ── WebSocket ─────────────────────────────────────────────────────────────
+    // ── One-Time Temporary Ticket & Safe Download ────────────────────────────
+    async function _getTicket(scope, target) {
+      if (!_authToken) {
+        _clearAuth();
+        location.replace('/login');
+        return null;
+      }
+      const payload = { scope };
+      if (scope === 'download' && target) {
+        payload.target = target;
+      }
+      try {
+        const res = await fetch('/api/ticket', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${_authToken}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 401) {
+          _clearAuth();
+          location.replace('/login');
+          return null;
+        }
+        if (!res.ok) {
+          return null;
+        }
+        const data = await res.json();
+        if (data && data.ok && data.ticket) {
+          return data.ticket;
+        }
+        return null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function downloadFile(filename) {
+      if (!filename) return;
+      toast('Preparando download…');
+      const ticket = await _getTicket('download', filename);
+      if (!ticket) {
+        toast('Erro ao autorizar download');
+        return;
+      }
+      const dlUrl = `/uploads/${encodeURIComponent(filename)}?ticket=${encodeURIComponent(ticket)}`;
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try { document.body.removeChild(a); } catch (_) {}
+      }, 1000);
+    }
+
+    // ── WebSocket with Auto-Reconnect, Exponential Backoff & Heartbeat ───────
     const feed  = document.getElementById('feed');
     const pill  = document.getElementById('pill');
     const stTxt = document.getElementById('st');
     const wake  = document.getElementById('wake');
 
-    const _wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const _wsUrl   = `${_wsProto}://${location.host}/ws?token=${encodeURIComponent(_authToken)}`;
-    const ws       = new WebSocket(_wsUrl);
+    let ws = null;
+    let _wsTimer = null;
+    let _heartbeatTimer = null;
+    let _backoff = 1000;
+    let _lastStatus = 'active';
 
-    ws.onopen    = () => { sys('Remote session active.'); toast('Connected to JARVIS'); };
-    ws.onclose   = () => sys('Connection lost — refresh to reconnect.');
-    ws.onerror   = () => sys('Connection error.');
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === 'log')           append(m.speaker, m.text);
-      if (m.type === 'status')        setStatus(m.state);
-      if (m.type === 'wake')          sys('Wake word detected — connecting…');
-      if (m.type === 'sys')           sys(m.text);
-      if (m.type === 'file_received') _onFileReceived(m);
-    };
+    function _setReconnectStatus() {
+      pill.className = 'pill reconnecting';
+      stTxt.textContent = navigator.onLine ? 'Reconectando…' : 'Offline';
+    }
+
+    function _startHeartbeat() {
+      clearInterval(_heartbeatTimer);
+      _heartbeatTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify({ type: 'ping' })); } catch (_) {}
+        }
+      }, 15000);
+    }
+
+    function _stopHeartbeat() {
+      clearInterval(_heartbeatTimer);
+      _heartbeatTimer = null;
+    }
+
+    let _isConnectingWs = false;
+
+    async function connectWs() {
+      if (_isConnectingWs || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) {
+        return;
+      }
+      _isConnectingWs = true;
+      clearTimeout(_wsTimer);
+      _setReconnectStatus();
+
+      const ticket = await _getTicket('ws');
+      if (!ticket) {
+        _isConnectingWs = false;
+        _scheduleReconnect();
+        return;
+      }
+
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        _isConnectingWs = false;
+        return;
+      }
+
+      const _wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+      const _wsUrl   = `${_wsProto}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`;
+
+      try {
+        ws = new WebSocket(_wsUrl);
+      } catch (err) {
+        _isConnectingWs = false;
+        _scheduleReconnect();
+        return;
+      }
+
+      ws.onopen = () => {
+        _isConnectingWs = false;
+        _backoff = 1000;
+        setStatus(_lastStatus);
+        sys('Sessão remota ativa.');
+        toast('Conectado ao JARVIS');
+        _startHeartbeat();
+      };
+
+      ws.onclose = (ev) => {
+        _isConnectingWs = false;
+        _stopHeartbeat();
+        if (ev.code === 4001) {
+          _clearAuth();
+          location.replace('/login');
+          return;
+        }
+        _setReconnectStatus();
+        _scheduleReconnect();
+      };
+
+      ws.onerror = () => {
+        _isConnectingWs = false;
+        _setReconnectStatus();
+      };
+
+      ws.onmessage = (e) => {
+        try {
+          const m = JSON.parse(e.data);
+          if (m.type === 'pong') return; // Heartbeat pong
+          if (m.type === 'log')           append(m.speaker, m.text);
+          if (m.type === 'status')        { _lastStatus = m.state; setStatus(m.state); }
+          if (m.type === 'wake')          sys('Wake word detected — connecting…');
+          if (m.type === 'sys')           sys(m.text);
+          if (m.type === 'file_received') _onFileReceived(m);
+        } catch (_) {}
+      };
+    }
+
+    function _scheduleReconnect(immediate = false) {
+      clearTimeout(_wsTimer);
+      if (immediate) {
+        _backoff = 1000;
+        connectWs();
+        return;
+      }
+      _wsTimer = setTimeout(() => {
+        connectWs();
+      }, _backoff);
+      _backoff = Math.min(_backoff * 1.5, 10000);
+    }
+
+    // Instant reconnect when mobile phone screen turns back on
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          _scheduleReconnect(true);
+        }
+      }
+    });
+
+    window.addEventListener('online', () => {
+      toast('Rede restabelecida');
+      _scheduleReconnect(true);
+    });
+
+    window.addEventListener('offline', () => {
+      pill.className = 'pill offline';
+      stTxt.textContent = 'Offline';
+    });
+
+    connectWs();
 
     function setStatus(s) {
       if (s === 'active') {
@@ -317,12 +535,17 @@
         if (xhr.status === 200) {
           let savedName = file.name;
           try { savedName = JSON.parse(xhr.responseText).name || file.name; } catch {}
-          const dlUrl = `/uploads/${encodeURIComponent(savedName)}?token=${encodeURIComponent(_authToken)}`;
           if (bar)  { bar.style.width = '100%'; bar.style.background = 'var(--green)'; }
           if (st)   { st.textContent = '✓'; st.className = 'fc-status done'; }
           if (lbl)  lbl.textContent = 'Sent';
-          if (meta) meta.insertAdjacentHTML('beforeend',
-            `<a class="fc-dl" href="${dlUrl}" download="${esc(savedName)}">⬇ Download back</a>`);
+          if (meta) {
+            const dlLink = document.createElement('a');
+            dlLink.className = 'fc-dl';
+            dlLink.href = '#';
+            dlLink.textContent = '⬇ Download back';
+            dlLink.onclick = (e) => { e.preventDefault(); downloadFile(savedName); };
+            meta.appendChild(dlLink);
+          }
           toast('File sent!');
         } else {
           let errMsg = 'Upload failed';
@@ -347,7 +570,6 @@
 
     // File received by another WebSocket client (e.g., second open tab)
     function _onFileReceived(m) {
-      const dlUrl = `/uploads/${encodeURIComponent(m.name)}?token=${encodeURIComponent(_authToken)}`;
       const card  = document.createElement('div');
       card.className = 'msg-file';
       card.innerHTML = `
@@ -356,7 +578,7 @@
           <div class="fc-lbl">Received</div>
           <div class="fc-name">${esc(m.name)}</div>
           <div class="fc-size">${_fmtSize(m.size)}</div>
-          <a class="fc-dl" href="${dlUrl}" download="${esc(m.name)}">⬇ Download</a>
+          <a class="fc-dl" href="#" onclick="event.preventDefault(); downloadFile('${esc(m.name)}');">⬇ Download</a>
         </div>
         <div class="fc-status done">✓</div>
       `;
@@ -442,23 +664,29 @@
       card.style.cssText = [
         'align-self:stretch', 'background:rgba(99,102,241,0.07)',
         'border:1px solid rgba(99,102,241,0.22)', 'border-radius:14px',
-        'padding:16px 18px', 'font-size:13px', 'line-height:1.8',
+        'padding:16px 18px', 'font-size:13px', 'line-height:1.7',
         'animation:pop 0.18s ease'
       ].join(';');
       card.innerHTML =
-        '<div style="font-weight:700;color:#818cf8;letter-spacing:.5px;margin-bottom:10px">🎤 One-time voice setup</div>' +
-        '<ol style="padding-left:18px;color:#8899aa;margin:0;display:flex;flex-direction:column;gap:4px">' +
-        '<li>Open a new tab → go to <span style="background:rgba(255,255,255,0.07);padding:1px 6px;border-radius:4px;font-family:monospace;font-size:12px">chrome://flags</span></li>' +
-        '<li>Search: <strong style="color:#dde3ed">Insecure origins treated as secure</strong></li>' +
-        '<li>Paste this URL into the box:<br><span id="flags-url" style="background:rgba(255,255,255,0.07);padding:2px 8px;border-radius:4px;font-family:monospace;font-size:11px;user-select:all;cursor:pointer">' + esc(origin) + '</span></li>' +
-        '<li>Set to <strong style="color:#22c55e">Enabled</strong> → tap <strong style="color:#dde3ed">Relaunch</strong></li>' +
-        '<li>Return here and tap 🎤</li>' +
+        '<div style="font-weight:700;color:#818cf8;letter-spacing:.5px;margin-bottom:8px">🎤 Configuração de Microfone (Contexto Seguro)</div>' +
+        '<div style="color:#dde3ed;margin-bottom:10px;font-size:12px;background:rgba(34,197,94,0.1);padding:10px 12px;border-radius:8px;border:1px solid rgba(34,197,94,0.25)">' +
+        '<strong style="color:#22c55e">⭐ Caminho Recomendado (Mais Fácil e Seguro):</strong><br>' +
+        'Acesse via <strong>Tailscale com HTTPS</strong> (ex: <code style="background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:3px">tailscale serve https / http://127.0.0.1:8000</code>). ' +
+        'O navegador reconhece o SSL automaticamente e libera o microfone sem abrir portas no roteador e sem mexer em flags!' +
+        '</div>' +
+        '<div style="color:#8899aa;font-size:11px;margin-bottom:6px"><strong>Método Alternativo Local (Apenas Wi-Fi local sem SSL):</strong></div>' +
+        '<ol style="padding-left:18px;color:#8899aa;margin:0;display:flex;flex-direction:column;gap:3px;font-size:12px">' +
+        '<li>Abra uma nova aba → acesse <span style="background:rgba(255,255,255,0.07);padding:1px 5px;border-radius:4px;font-family:monospace">chrome://flags</span></li>' +
+        '<li>Pesquise por: <strong style="color:#dde3ed">Insecure origins treated as secure</strong></li>' +
+        '<li>Cole a URL deste Dashboard:<br><span id="flags-url" style="background:rgba(255,255,255,0.07);padding:2px 8px;border-radius:4px;font-family:monospace;font-size:11px;user-select:all;cursor:pointer;color:#818cf8">' + esc(origin) + '</span></li>' +
+        '<li>Marque como <strong style="color:#22c55e">Enabled</strong> → toque em <strong style="color:#dde3ed">Relaunch</strong></li>' +
+        '<li>Retorne aqui e toque no microfone 🎤</li>' +
         '</ol>';
       feed.appendChild(card);
       feed.scrollTop = feed.scrollHeight;
       // tap to copy
       card.querySelector('#flags-url').addEventListener('click', () => {
-        navigator.clipboard?.writeText(origin).then(() => toast('URL copied!')).catch(() => {});
+        navigator.clipboard?.writeText(origin).then(() => toast('URL copiada!')).catch(() => {});
       });
     }
 
@@ -487,9 +715,17 @@
       catch (_) { ctx = new AudioContext(); }
       if (ctx.state === 'suspended') await ctx.resume();
 
+      const ticket = await _getTicket('phone-audio');
+      if (!ticket) {
+        sys('Falha ao autorizar microfone remoto.');
+        if (stream) { stream.getTracks().forEach(t => t.stop()); }
+        if (ctx) { try { ctx.close(); } catch (_) {} }
+        return;
+      }
+
       const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(
-        `${wsProto}://${location.host}/ws/phone-audio?token=${encodeURIComponent(_authToken)}`
+        `${wsProto}://${location.host}/ws/phone-audio?ticket=${encodeURIComponent(ticket)}`
       );
       ws.binaryType = 'arraybuffer';
 
@@ -536,7 +772,13 @@
         toast('🎤 Live');
       };
 
-      ws.onclose = () => { _stopVoice(); };
+      ws.onclose = (ev) => {
+        _stopVoice();
+        if (ev && ev.code === 4001) {
+          _clearAuth();
+          location.replace('/login');
+        }
+      };
       ws.onerror = () => { sys('Voice connection failed.'); _stopVoice(); };
 
       _voiceWs  = ws;

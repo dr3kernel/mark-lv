@@ -29,8 +29,13 @@ import math
 import random
 
 import numpy as np
-from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
-from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient
+try:
+    from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
+    from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient, QPixmap
+    _QT_OK = True
+except ImportError:
+    _QT_OK = False
+    QLineF = QPointF = QRectF = Qt = QBrush = QColor = QPainter = QPen = QPolygonF = QRadialGradient = QPixmap = None
 
 from core.avatar_mesh import JAW_MAX, JAW_PIVOT, get_head_mesh
 
@@ -151,6 +156,8 @@ class HoloAvatar:
 
         self._lut_cache: list = []
         self._lut_key = None
+        self._aura_cache: dict[int, QPixmap] = {}
+        self._aura_key: tuple[int, int] | None = None
 
         n = self._v0.shape[0]
         self._v = np.empty((n, 3), dtype=np.float32)
@@ -491,13 +498,40 @@ class HoloAvatar:
 
         # ── aura ────────────────────────────────────────────────────────────
         ar = r * 1.95
-        grad = QRadialGradient(cx, cy, ar)
-        grad.setColorAt(0.00, _c(primary, 34 + 66 * amp))
-        grad.setColorAt(0.38, _c(primary, 20 + 40 * amp))
-        grad.setColorAt(1.00, _c(primary, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(grad))
-        p.drawEllipse(QRectF(cx - ar, cy - ar, ar * 2, ar * 2))
+        if _QT_OK and QPixmap is not None and ar > 0.5:
+            diam = int(math.ceil(ar * 2.0))
+            key = (diam, primary.rgb())
+            if self._aura_key != key:
+                self._aura_cache.clear()
+                self._aura_key = key
+            step = max(0, min(31, int(round(amp * 31))))
+            pm = self._aura_cache.get(step)
+            if pm is None:
+                amp_q = step / 31.0
+                pm = QPixmap(diam, diam)
+                pm.fill(QColor(0, 0, 0, 0))
+                cp = QPainter(pm)
+                if cp.isActive():
+                    cp.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    grad = QRadialGradient(ar, ar, ar)
+                    grad.setColorAt(0.00, _c(primary, 34 + 66 * amp_q))
+                    grad.setColorAt(0.38, _c(primary, 20 + 40 * amp_q))
+                    grad.setColorAt(1.00, _c(primary, 0))
+                    cp.setPen(Qt.PenStyle.NoPen)
+                    cp.setBrush(QBrush(grad))
+                    cp.drawEllipse(QRectF(0.0, 0.0, ar * 2.0, ar * 2.0))
+                    cp.end()
+                self._aura_cache[step] = pm
+            p.drawPixmap(QRectF(cx - ar, cy - ar, ar * 2.0, ar * 2.0),
+                         pm, QRectF(0.0, 0.0, ar * 2.0, ar * 2.0))
+        else:
+            grad = QRadialGradient(cx, cy, ar)
+            grad.setColorAt(0.00, _c(primary, 34 + 66 * amp))
+            grad.setColorAt(0.38, _c(primary, 20 + 40 * amp))
+            grad.setColorAt(1.00, _c(primary, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(grad))
+            p.drawEllipse(QRectF(cx - ar, cy - ar, ar * 2, ar * 2))
 
         # ── project ─────────────────────────────────────────────────────────
         w = _CAM_D - verts[:, 2]
@@ -506,13 +540,16 @@ class HoloAvatar:
         xs = cx + verts[:, 0] * k
         ys = cy - verts[:, 1] * k
 
+        pts = [QPointF(float(x), float(y)) for x, y in zip(xs, ys)]
+
         if self.shaded:
-            self._paint_surface(p, xs, ys, norms, verts, primary, bg, amp)
-        self._paint_wire(p, xs, ys, norms, verts, primary, bg, amp)
-        self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp)
+            self._paint_surface(p, xs, ys, norms, verts, primary, bg, amp, pts)
+        self._paint_wire(p, xs, ys, norms, verts, primary, bg, amp, pts)
+        self._paint_features(p, xs, ys, norms, r, primary, accent, bg, amp, pts)
 
     def _paint_surface(self, p: QPainter, xs, ys, norms, verts,
-                       primary: QColor, bg: QColor, amp: float) -> None:
+                       primary: QColor, bg: QColor, amp: float,
+                       pts: list | None = None) -> None:
         """Fill the camera-facing triangles so the head reads as a lit volume."""
         a, b, c = self._fa, self._fb, self._fc
 
@@ -538,10 +575,6 @@ class HoloAvatar:
         fn = fn[vis]
         nz = nz[vis]
 
-        ax, ay = xs[a][vis], ys[a][vis]
-        bx, by = xs[b][vis], ys[b][vis]
-        cxx, cyy = xs[c][vis], ys[c][vis]
-
         # A rim term for the glass edge plus a key light high on the left. The
         # light leans off-axis on purpose: weight it towards the camera and
         # every front-facing facet returns the same value, which is a flat mask.
@@ -560,7 +593,6 @@ class HoloAvatar:
         # interleaves them into a torn seam.
         fz = (verts[a, 2][vis] + verts[b, 2][vis] + verts[c, 2][vis]) * (1.0 / 3.0)
         order = np.argsort(self._fgroup[vis] * 1000.0 + fz, kind="stable")
-        tris = np.stack([ax, ay, bx, by, cxx, cyy], axis=1)[order].tolist()
         shade = idx[order].tolist()
         lut = self._lut(bg, primary)
 
@@ -569,14 +601,33 @@ class HoloAvatar:
         # the antialiased wireframe drawn afterwards covers the outline.
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         p.setPen(Qt.PenStyle.NoPen)
-        for q, sh in zip(tris, shade):
-            p.setBrush(lut[sh])
-            p.drawPolygon(QPolygonF([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
-                                     QPointF(q[4], q[5])]))
+        if pts is not None:
+            vis_a = a[vis][order].tolist()
+            vis_b = b[vis][order].tolist()
+            vis_c = c[vis][order].tolist()
+            last_sh = -1
+            for ia, ib, ic, sh in zip(vis_a, vis_b, vis_c, shade):
+                if sh != last_sh:
+                    p.setBrush(lut[sh])
+                    last_sh = sh
+                p.drawPolygon([pts[ia], pts[ib], pts[ic]])
+        else:
+            ax, ay = xs[a][vis], ys[a][vis]
+            bx, by = xs[b][vis], ys[b][vis]
+            cxx, cyy = xs[c][vis], ys[c][vis]
+            tris = np.stack([ax, ay, bx, by, cxx, cyy], axis=1)[order].tolist()
+            last_sh = -1
+            for q, sh in zip(tris, shade):
+                if sh != last_sh:
+                    p.setBrush(lut[sh])
+                    last_sh = sh
+                p.drawPolygon([QPointF(q[0], q[1]), QPointF(q[2], q[3]),
+                               QPointF(q[4], q[5])])
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     def _paint_wire(self, p: QPainter, xs, ys, norms, verts,
-                    primary: QColor, bg: QColor, amp: float) -> None:
+                    primary: QColor, bg: QColor, amp: float,
+                    pts: list | None = None) -> None:
         nz = norms[:, 2]
         fres = np.abs(1.0 - np.abs(nz)) ** 1.5
         if self.shaded:
@@ -604,9 +655,16 @@ class HoloAvatar:
         keep = keep[order]
         bounds = np.searchsorted(bucket[order], np.arange(_BUCKETS + 1))
 
-        e0, e1 = self._e0[keep], self._e1[keep]
-        quad = np.stack([xs[e0], ys[e0], xs[e1], ys[e1]], axis=1).tolist()
-        lines = [QLineF(q[0], q[1], q[2], q[3]) for q in quad]
+        if pts is not None:
+            e0 = self._e0[keep].tolist()
+            e1 = self._e1[keep].tolist()
+            pt_pairs = [None] * (len(e0) * 2)
+            pt_pairs[0::2] = [pts[i] for i in e0]
+            pt_pairs[1::2] = [pts[i] for i in e1]
+        else:
+            e0, e1 = self._e0[keep], self._e1[keep]
+            quad = np.stack([xs[e0], ys[e0], xs[e1], ys[e1]], axis=1).tolist()
+            lines = [QLineF(q[0], q[1], q[2], q[3]) for q in quad]
 
         skin = _blend(bg, primary, 132) if self.shaded else bg
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -614,7 +672,6 @@ class HoloAvatar:
             lo, hi = int(bounds[b]), int(bounds[b + 1])
             if hi <= lo:
                 continue
-            seg = lines[lo:hi]
             a = 255.0 * min(1.0, (b + 0.5) / _BUCKETS)
             if self.shaded:
                 # These sit on lit skin, so pre-mix against a representative
@@ -623,17 +680,22 @@ class HoloAvatar:
                 p.setPen(QPen(_blend(skin, primary, a * 0.75), 1.0))
             else:
                 p.setPen(QPen(_blend(bg, primary, a), 1.0))
-            p.drawLines(seg)
+            if pts is not None:
+                p.drawLines(pt_pairs[2 * lo : 2 * hi])
+            else:
+                p.drawLines(lines[lo:hi])
 
     # ── face ────────────────────────────────────────────────────────────────
 
-    def _ring(self, xs, ys, idx) -> QPolygonF:
+    def _ring(self, xs, ys, idx, pts: list | None = None) -> QPolygonF:
+        if pts is not None:
+            return QPolygonF([pts[i] for i in idx])
         return QPolygonF([QPointF(float(x), float(y))
                           for x, y in zip(xs[idx], ys[idx])])
 
     def _paint_features(self, p: QPainter, xs, ys, norms, r: float,
                         primary: QColor, accent: QColor, bg: QColor,
-                        amp: float) -> None:
+                        amp: float, pts: list | None = None) -> None:
         """Eyes, brows and the mouth cavity, drawn from the real landmark rings.
 
         The canonical model's eyes and lips are closed skin — the geometry gives
@@ -650,11 +712,16 @@ class HoloAvatar:
         # ── eyes ────────────────────────────────────────────────────────────
         for key in ("eye_l", "eye_r"):
             idx = lm[key]
-            ex, ey = xs[idx], ys[idx]
-            mid_y = float(ey.mean())
             if vis < 0.999:
+                ex, ey = xs[idx], ys[idx]
+                mid_y = float(ey.mean())
                 ey = mid_y + (ey - mid_y) * max(0.04, vis)
-            poly = QPolygonF([QPointF(float(a), float(b)) for a, b in zip(ex, ey)])
+                poly = QPolygonF([QPointF(float(a), float(b)) for a, b in zip(ex, ey)])
+            elif pts is not None:
+                poly = QPolygonF([pts[i] for i in idx])
+            else:
+                ex, ey = xs[idx], ys[idx]
+                poly = QPolygonF([QPointF(float(a), float(b)) for a, b in zip(ex, ey)])
 
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(_blend(bg, primary, 22)))       # socket shadow
@@ -680,10 +747,10 @@ class HoloAvatar:
         p.setPen(QPen(_c(primary, 150 * face), 1.7))
         for key in ("brow_l", "brow_r"):
             idx = lm[key]
-            p.drawPolyline(self._ring(xs, ys, idx))
+            p.drawPolyline(self._ring(xs, ys, idx, pts))
 
         # ── mouth ───────────────────────────────────────────────────────────
-        inner = self._ring(xs, ys, lm["lips_in"])
+        inner = self._ring(xs, ys, lm["lips_in"], pts)
         open_h = inner.boundingRect().height()
 
         p.setPen(Qt.PenStyle.NoPen)
@@ -696,13 +763,19 @@ class HoloAvatar:
 
             # Upper teeth: a bright strip hanging from the upper lip. It is the
             # single cheapest thing that makes an open mouth look like speech.
-            ux, uy = xs[self._lip_up], ys[self._lip_up]
             th = open_h * 0.30
-            pts = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
-            pts += [QPointF(float(x), float(y) + th)
-                    for x, y in zip(ux[::-1], uy[::-1])]
+            lip_up_idx = self._lip_up
+            if pts is not None:
+                pts_teeth = [pts[i] for i in lip_up_idx]
+                pts_teeth += [QPointF(pts[i].x(), pts[i].y() + th)
+                              for i in reversed(lip_up_idx)]
+            else:
+                ux, uy = xs[lip_up_idx], ys[lip_up_idx]
+                pts_teeth = [QPointF(float(x), float(y)) for x, y in zip(ux, uy)]
+                pts_teeth += [QPointF(float(x), float(y) + th)
+                              for x, y in zip(ux[::-1], uy[::-1])]
             p.setBrush(QBrush(_blend(bg, primary, 150 + 60 * self._mouth)))
-            p.drawPolygon(QPolygonF(pts))
+            p.drawPolygon(QPolygonF(pts_teeth))
 
             # A warm pool at the back of the throat, strongest when wide open.
             p.setBrush(QBrush(_c(accent, 40 * self._mouth * face)))
@@ -712,4 +785,4 @@ class HoloAvatar:
         p.setPen(QPen(_c(primary, (150 + 70 * self._mouth) * face), 1.3))
         p.drawPolygon(inner)                       # lip edge
         p.setPen(QPen(_c(primary, 110 * face), 1.1))
-        p.drawPolygon(self._ring(xs, ys, lm["lips_out"]))
+        p.drawPolygon(self._ring(xs, ys, lm["lips_out"], pts))

@@ -38,6 +38,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Optional
 
 # A pending confirmation is abandoned after this long. Chosen to outlast a
@@ -159,3 +160,91 @@ def pending_title() -> str:
         if time.monotonic() - _pending.at > TIMEOUT_SECONDS:
             return ""
         return _pending.title
+
+
+EXTERNAL_ACTIONS = {"send_message", "delete_data", "publish", "financial"}
+
+
+def is_external_action_confirmed(action_type: str, details: dict, explicit_confirmation: dict | None) -> bool:
+    """Check if an explicit confirmation token/data accurately confirms the action.
+
+    Requirements:
+    - send_message: requires matching receiver/recipient AND exact message text.
+    - delete_data: requires matching target.
+    - publish: requires matching platform and exact content.
+    - financial: requires matching amount and recipient.
+    """
+    if not explicit_confirmation or not isinstance(explicit_confirmation, dict):
+        return False
+
+    if action_type == "send_message":
+        req_rcv = str(details.get("recipient", "")).strip()
+        req_txt = str(details.get("text", "")).strip()
+        conf_rcv = str(explicit_confirmation.get("recipient", "")).strip()
+        conf_txt = str(explicit_confirmation.get("text", "")).strip()
+        return bool(req_rcv and req_txt and req_rcv == conf_rcv and req_txt == conf_txt)
+
+    if action_type == "delete_data":
+        req_target = str(details.get("target", "")).strip()
+        conf_target = str(explicit_confirmation.get("target", "")).strip()
+        if not req_target or not conf_target:
+            return False
+        return req_target == conf_target or Path(req_target).name == conf_target
+
+    if action_type == "publish":
+        req_plat = str(details.get("platform", "")).strip()
+        req_cnt = str(details.get("content", "")).strip()
+        conf_plat = str(explicit_confirmation.get("platform", "")).strip()
+        conf_cnt = str(explicit_confirmation.get("content", "")).strip()
+        return bool(req_plat and req_cnt and req_plat == conf_plat and req_cnt == conf_cnt)
+
+    if action_type == "financial":
+        req_amt = str(details.get("amount", "")).strip()
+        req_dest = str(details.get("recipient", "") or details.get("destination", "")).strip()
+        conf_amt = str(explicit_confirmation.get("amount", "")).strip()
+        conf_dest = str(explicit_confirmation.get("recipient", "") or explicit_confirmation.get("destination", "")).strip()
+        return bool(req_amt and req_dest and req_amt == conf_amt and req_dest == conf_dest)
+
+    return False
+
+
+def gate_external_action(
+    action_type: str,
+    details: dict,
+    run_fn: Callable[[], str],
+    explicit_confirmation: dict | None = None,
+) -> str:
+    """Enforces explicit human confirmation on external/irreversible actions.
+
+    If explicit confirmation with exact required fields is verified, executes run_fn immediately.
+    Otherwise, parks the action behind the UI confirmation gate (request).
+    Without UI or explicit confirmation, execution is strictly refused.
+    """
+    if is_external_action_confirmed(action_type, details, explicit_confirmation):
+        _log(f"SYS: Ação externa '{action_type}' executada com confirmação explícita.")
+        return run_fn()
+
+    title = details.get("title") or f"Confirmar {action_type}"
+    detail = details.get("detail")
+    if not detail:
+        if action_type == "send_message":
+            detail = f"Destinatário: {details.get('recipient')}\nTexto exato: {details.get('text')}"
+        elif action_type == "delete_data":
+            detail = f"Apagar dados: {details.get('target')}"
+        elif action_type == "publish":
+            detail = f"Publicar em: {details.get('platform')}\nConteúdo: {details.get('content')}"
+        elif action_type == "financial":
+            detail = f"Ação financeira: {details.get('amount')} para {details.get('recipient')}"
+        else:
+            detail = str(details)
+
+    key = f"{action_type}_{int(time.monotonic())}"
+    return request(key=key, title=title, detail=detail, run=run_fn)
+
+
+def is_auto_resend_allowed(action_type: str = "send_message") -> bool:
+    """Prohibits automatic resend after connection failure for unconfirmed messages/actions.
+    Never resend a message whose delivery was not confirmed.
+    """
+    return False
+

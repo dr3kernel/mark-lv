@@ -5,28 +5,47 @@
 # never be.
 
 # ── Secrets. Committing any of these publishes them. ──────────────────────────
-# your Gemini API key, plus per-plugin credentials
-config/api_keys.json
+# your Gemini API key, plus per-plugin credentials and backups
+config/api_keys*.json*
+config/*.bak*
+*.bak
+*.bak*
+api_keys*.json*
+
 # the dashboard's TLS private key and certificate
 config/certs/
+certs/
+*.key
+*.pem
+
 # a LINKED WhatsApp session — committing it hands somebody your WhatsApp account, not just a key
 config/whatsapp_web/
+whatsapp_web/
+
 # Google OAuth tokens (Gmail / Calendar plugins)
 **/token*.json
+token*.json
+
 # Google OAuth client secrets
 **/client_secret*.json
+client_secret*.json
 *credentials*.json
+
 .env
 .env.*
+.env*
 config/plugin_trust.json
 plugin_trust.json
 
 # ── Personal data the assistant accumulates about you ─────────────────────────
-memory/long_term.json
+memory/long_term.json*
+long_term.json*
 memory/*.db
 memory/*.bak*
 memory/*.pre_encrypt.bak
 memory/*.enc
+memory/*cache*.json
+memory/briefing_cache.json
 
 # ── Python build noise ────────────────────────────────────────────────────────
 __pycache__/
@@ -58,3 +77,5 @@ logs/
 downloads/
 screenshots/
 quarantine/
+backup/
+backups/

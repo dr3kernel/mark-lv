@@ -173,6 +173,14 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
         if path.name.startswith("_"):
             continue
         try:
+            # Fast static pre-check: skip helper/capture modules that do not declare TOOL
+            try:
+                code_text = path.read_text(encoding="utf-8", errors="ignore")
+                if not re.search(r"^\s*TOOL\s*=", code_text, re.MULTILINE):
+                    continue
+            except Exception:
+                pass
+
             module_name = f"actions.{path.stem}"
             # Reuse the already-imported module when present so handlers are the
             # same objects the rest of the app holds.

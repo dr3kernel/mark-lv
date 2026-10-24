@@ -15,8 +15,10 @@ import re
 import secrets
 import socket
 import string
+import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from core import payload_guard
 from core.payload_guard import sanitize_client_error
@@ -51,6 +53,8 @@ _DEVICE_TOKEN_TTL   = 30 * 86400      # 30 days
 _MAX_LOGIN_FAILURES = 5
 _LOGIN_WINDOW_SECS  = 60.0
 _LOGIN_BLOCK_SECS   = 300.0
+_TICKET_TTL         = 30.0            # 30 seconds (monotonic)
+_ALLOWED_TICKET_SCOPES = {"ws", "phone-audio", "download"}
 
 
 def _bind_host() -> str:
@@ -437,7 +441,10 @@ class DashboardServer:
         self._login_failures: dict[str, list[float]] = {}  # ip → list[failure_timestamp]
         self._blocked_ips: dict[str, float] = {}           # ip → blocked_until
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=25)
+        self._phone_audio_clients: set[WebSocket] = set()
         self._uploads_dir                 = UPLOADS_DIR
+        self._tickets: dict[str, dict]    = {}   # ticket_id -> {"token": auth_token, "scope": scope, "target": target, "expires_at": float}
+        self._ticket_lock                 = threading.Lock()
         self._login_html                  = _read("login.html")
         self._app_html                    = _read("app.html")
         self.app                          = self._build_app()
@@ -522,6 +529,124 @@ class DashboardServer:
             return None
         return sess
 
+    def _is_origin_allowed(self, origin: str | None) -> bool:
+        """Validate WebSocket Origin header against configured trusted origins.
+
+        Non-browser clients that omit the Origin header are permitted, provided
+        they supply a valid authentication token. Browser clients with an Origin
+        header must match one of the server's legitimate local or LAN origins.
+        """
+        if not origin:
+            # Non-browser clients (native mobile apps, CLI, automated tests)
+            # do not send an Origin header. Authentication is enforced via token.
+            return True
+
+        clean = origin.strip().rstrip("/")
+        if "@" in clean:
+            return False
+
+        try:
+            parsed = urlsplit(clean)
+            if parsed.scheme not in ("http", "https"):
+                return False
+
+            # RFC 6454: Serialized origins never contain userinfo, path, query, or fragment
+            if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+                return False
+
+            hostname = (parsed.hostname or "").lower()
+            if not hostname:
+                return False
+
+            # Port parsing is lazy in urlsplit and raises ValueError on malformed ports (e.g. 8000:8000)
+            port = parsed.port
+        except Exception:
+            return False
+
+        allowed_hosts = {"localhost", "127.0.0.1", "::1", "[::1]"}
+        if _bind_host() == "0.0.0.0":
+            if self._ip:
+                allowed_hosts.add(self._ip.lower())
+            cur_lan = _local_ip()
+            if cur_lan:
+                allowed_hosts.add(cur_lan.lower())
+
+        if hostname not in allowed_hosts:
+            return False
+
+        allowed_ports = {PORT, PORT + 1}
+        if port not in allowed_ports:
+            return False
+
+        return True
+
+    def _create_ticket(
+        self, auth_token: str, scope: str, target: str | None = None, ttl: float = _TICKET_TTL
+    ) -> str:
+        ticket = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self._ticket_lock:
+            # Clean expired tickets in-place without replacing dictionary reference
+            expired = [k for k, v in self._tickets.items() if v.get("expires_at", 0) <= now]
+            for k in expired:
+                self._tickets.pop(k, None)
+
+            self._tickets[ticket] = {
+                "token": auth_token,
+                "scope": scope,
+                "target": target,
+                "expires_at": now + ttl,
+            }
+        return ticket
+
+    def _consume_ticket(
+        self, ticket: str, expected_scope: str, expected_target: str | None = None
+    ) -> str | None:
+        """Atomically validate and consume a one-time ticket.
+
+        Returns the associated auth_token if valid and active, or None if rejected.
+        Enforces:
+        - Single-use atomic extraction.
+        - Monotonic expiration (30s TTL).
+        - Strict scope match.
+        - Strict target resource match (for downloads).
+        - Validity of the underlying session token (fails if session revoked/expired).
+        """
+        if not ticket:
+            return None
+
+        now = time.monotonic()
+        with self._ticket_lock:
+            # Atomic pop: retrieved and deleted in a single step (guarantees single-use)
+            t_data = self._tickets.pop(ticket, None)
+            if not t_data:
+                return None
+
+            # Clean other expired entries in-place while holding lock
+            expired = [k for k, v in self._tickets.items() if v.get("expires_at", 0) <= now]
+            for k in expired:
+                self._tickets.pop(k, None)
+
+        # Check expiration
+        if t_data.get("expires_at", 0) <= now:
+            return None
+
+        # Check scope match
+        if t_data.get("scope") != expected_scope:
+            return None
+
+        # Check target resource match for download scope
+        if expected_scope == "download":
+            if t_data.get("target") != expected_target:
+                return None
+
+        # Check associated session validity
+        auth_tok = t_data.get("token")
+        if not auth_tok or not self._is_token_valid(auth_tok):
+            return None
+
+        return auth_tok
+
     # ── one-time key management ───────────────────────────────────────────
 
     def new_key(self, expiry_secs: int = 600) -> str:
@@ -594,13 +719,56 @@ class DashboardServer:
             return self._is_token_valid(tok)
 
         # serve CryptoJS from local cache, fallback to CDN redirect
+        @app.get("/manifest.json")
+        async def manifest():
+            mf = STATIC_DIR / "manifest.json"
+            if mf.exists():
+                return FileResponse(
+                    str(mf),
+                    media_type="application/manifest+json",
+                    headers={"Cache-Control": "public, max-age=3600"},
+                )
+            return JSONResponse({"error": "manifest not found"}, status_code=404)
+
+        @app.get("/sw.js")
+        async def service_worker():
+            sw = STATIC_DIR / "sw.js"
+            if sw.exists():
+                return FileResponse(
+                    str(sw),
+                    media_type="application/javascript",
+                    headers={
+                        "Service-Worker-Allowed": "/",
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                    },
+                )
+            return JSONResponse({"error": "service worker not found"}, status_code=404)
+
         @app.get("/static/crypto.js")
         async def serve_crypto():
             if _CRYPTOJS_FILE.exists():
                 return FileResponse(str(_CRYPTOJS_FILE),
-                                    media_type="application/javascript")
+                                    media_type="application/javascript",
+                                    headers={"Cache-Control": "public, max-age=86400"})
             from fastapi.responses import RedirectResponse
             return RedirectResponse(_CRYPTOJS_CDN)
+
+        @app.get("/static/{file_name}")
+        async def serve_static_asset(file_name: str):
+            safe = Path(file_name).name
+            target = (STATIC_DIR / safe).resolve()
+            if not target.is_relative_to(STATIC_DIR.resolve()) or not target.exists():
+                return JSONResponse({"error": "Not found"}, status_code=404)
+            mt = "application/octet-stream"
+            if safe.endswith(".png"):
+                mt = "image/png"
+            elif safe.endswith(".ico"):
+                mt = "image/x-icon"
+            elif safe.endswith(".js"):
+                mt = "application/javascript"
+            elif safe.endswith(".json"):
+                mt = "application/json"
+            return FileResponse(str(target), media_type=mt, headers={"Cache-Control": "public, max-age=86400"})
 
         @app.get("/login", response_class=HTMLResponse)
         async def login_page():
@@ -708,9 +876,13 @@ class DashboardServer:
 </style></head>
 <body>
 <script>
+  const _exp = Date.now() + 7 * 86400000;
+  localStorage.setItem('jarvis_token','{tok}');
+  localStorage.setItem('jarvis_key','{key}');
+  localStorage.setItem('jarvis_token_exp', _exp.toString());
+  localStorage.setItem('jarvis_device_token','{dev_tok}');
   sessionStorage.setItem('jarvis_token','{tok}');
   sessionStorage.setItem('jarvis_key','{key}');
-  localStorage.setItem('jarvis_device_token','{dev_tok}');
   setTimeout(function(){{location.replace('/')}},400);
 </script>
 <p>Connecting to JARVIS…</p>
@@ -742,6 +914,60 @@ class DashboardServer:
             ))
             return JSONResponse({"ok": True, "token": tok, "key": session_key})
 
+        @app.post("/api/ticket")
+        async def create_ticket_ep(req: Request):
+            if not _auth(req):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            raw_body = await req.body()
+            schema = {
+                "scope": {"type": str, "required": True, "max_chars": 32, "min_chars": 1},
+                "target": {"type": str, "required": False, "max_chars": 255},
+            }
+            ok, body, err_msg, status = payload_guard.validate_json_payload(
+                raw_body, schema=schema, max_bytes=4096, allow_extra=False
+            )
+            if not ok or body is None:
+                return JSONResponse({"error": sanitize_client_error(err_msg)}, status_code=status)
+
+            scope = str(body.get("scope", "")).strip().lower()
+            if scope not in _ALLOWED_TICKET_SCOPES:
+                return JSONResponse(
+                    {"error": "Invalid scope. Must be 'ws', 'phone-audio', or 'download'."},
+                    status_code=400,
+                )
+
+            raw_target = body.get("target")
+            target: str | None = None
+
+            if scope == "download":
+                if not raw_target or not isinstance(raw_target, str) or not raw_target.strip():
+                    return JSONResponse(
+                        {"error": "'target' filename is required for 'download' scope."},
+                        status_code=400,
+                    )
+                target_str = raw_target.strip()
+                if "/" in target_str or "\\" in target_str or ":" in target_str or "\x00" in target_str:
+                    return JSONResponse({"error": "Invalid target filename."}, status_code=400)
+                clean_name = Path(target_str).name
+                if not clean_name or clean_name in (".", "..") or clean_name != target_str:
+                    return JSONResponse({"error": "Invalid target filename."}, status_code=400)
+                target = clean_name
+            else:
+                if raw_target is not None and str(raw_target).strip() != "":
+                    return JSONResponse(
+                        {"error": f"'target' is not permitted for '{scope}' scope."},
+                        status_code=400,
+                    )
+
+            token = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            ticket = self._create_ticket(auth_token=token, scope=scope, target=target, ttl=_TICKET_TTL)
+
+            return JSONResponse(
+                {"ok": True, "ticket": ticket, "expires_in": int(_TICKET_TTL)},
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
+
         @app.post("/api/revoke-devices")
         async def revoke_devices(req: Request):
             """Invalidate all persistent device tokens (admin action)."""
@@ -749,7 +975,24 @@ class DashboardServer:
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
             count = len(self._device_sessions)
             self._device_sessions.clear()
-            return JSONResponse({"ok": True, "revoked": count})
+            for ws in list(self._clients):
+                try:
+                    await ws.close(code=4001)
+                except Exception:
+                    pass
+            for ws in list(self._phone_audio_clients):
+                try:
+                    await ws.close(code=4001)
+                except Exception:
+                    pass
+            self._tokens.clear()
+            self._token_keys.clear()
+            with self._ticket_lock:
+                self._tickets.clear()
+            return JSONResponse(
+                {"ok": True, "revoked": count},
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"}
+            )
 
         @app.post("/api/command")
         async def command(req: Request):
@@ -779,7 +1022,7 @@ class DashboardServer:
                 await self._command_queue.put(text)
                 if self._wake_callback:
                     self._wake_callback()
-            return JSONResponse({"ok": True})
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
         @app.post("/api/wake")
         async def wake_ep(req: Request):
@@ -787,17 +1030,23 @@ class DashboardServer:
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
             if self._wake_callback:
                 self._wake_callback()
-            return JSONResponse({"ok": True})
+            return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
         # ── Phone mic real-time audio → Gemini Live ──────────────────────────
 
         @app.websocket("/ws/phone-audio")
-        async def phone_audio_ws(websocket: WebSocket, token: str = ""):
-            tok = token.strip()
-            if not tok or not self._is_token_valid(tok):
+        async def phone_audio_ws(websocket: WebSocket, ticket: str = ""):
+            origin = websocket.headers.get("origin")
+            if not self._is_origin_allowed(origin):
+                await websocket.close(code=4003)
+                return
+            t = ticket.strip()
+            tok = self._consume_ticket(t, expected_scope="phone-audio")
+            if not tok:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
+            self._phone_audio_clients.add(websocket)
             asyncio.create_task(self.broadcast(
                 {"type": "sys", "text": "Phone microphone live."}
             ))
@@ -824,6 +1073,7 @@ class DashboardServer:
             except WebSocketDisconnect:
                 pass
             finally:
+                self._phone_audio_clients.discard(websocket)
                 asyncio.create_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
                 ))
@@ -902,24 +1152,48 @@ class DashboardServer:
                     files.append({"name": f.name, "size": f.stat().st_size})
             except Exception:
                 pass
-            return JSONResponse({"files": files})
+            return JSONResponse({"files": files}, headers={"Cache-Control": "no-store, no-cache, must-revalidate"})
 
-        @app.get("/uploads/{filename}")
-        async def download_file(filename: str, token: str = ""):
-            # Auth via query param — browser <a download> can't send custom headers
-            tok = token.strip()
-            if not tok or not self._is_token_valid(tok):
-                return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            safe = re.sub(r'[/\\]', '', filename)
-            path = self._uploads_dir / safe
-            if not path.exists() or not path.is_file():
+        @app.get("/uploads/{filename:path}")
+        async def download_file(filename: str, ticket: str = ""):
+            # Auth via single-use 30s ticket bound to the exact target filename
+            try:
+                base_dir = self._uploads_dir.resolve()
+                if "/" in filename or "\\" in filename or ":" in filename or "\x00" in filename:
+                    return JSONResponse({"error": "Not found"}, status_code=404)
+
+                clean_name = Path(filename).name
+                if not clean_name or clean_name in (".", "..") or clean_name != filename:
+                    return JSONResponse({"error": "Not found"}, status_code=404)
+
+                target = (base_dir / clean_name).resolve()
+                if not target.is_relative_to(base_dir):
+                    return JSONResponse({"error": "Not found"}, status_code=404)
+            except (ValueError, OSError):
                 return JSONResponse({"error": "Not found"}, status_code=404)
-            return FileResponse(str(path), filename=safe)
+
+            t = ticket.strip()
+            if not t:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            tok = self._consume_ticket(t, expected_scope="download", expected_target=clean_name)
+            if not tok:
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            if not target.is_file():
+                return JSONResponse({"error": "Not found"}, status_code=404)
+
+            return FileResponse(str(target), filename=clean_name)
 
         @app.websocket("/ws")
-        async def ws_ep(websocket: WebSocket, token: str = ""):
-            tok = token.strip()
-            if not tok or not self._is_token_valid(tok):
+        async def ws_ep(websocket: WebSocket, ticket: str = ""):
+            origin = websocket.headers.get("origin")
+            if not self._is_origin_allowed(origin):
+                await websocket.close(code=4003)
+                return
+            t = ticket.strip()
+            tok = self._consume_ticket(t, expected_scope="ws")
+            if not tok:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
@@ -950,6 +1224,13 @@ class DashboardServer:
                     )
                     if not ok or not data:
                         _log.warning(f"Invalid WebSocket message frame: {err_msg}")
+                        continue
+
+                    if data.get("type") == "ping":
+                        try:
+                            await websocket.send_json({"type": "pong"})
+                        except Exception:
+                            pass
                         continue
 
                     if data.get("type") == "command":

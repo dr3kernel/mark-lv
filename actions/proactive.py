@@ -59,7 +59,11 @@ class ProactiveEngine:
         """
         from memory.memory_manager import format_memory_for_prompt
 
-        now      = datetime.now()
+        try:
+            from core.time_utils import get_local_now
+            now = get_local_now()
+        except Exception:
+            now = datetime.now()
         hour     = now.hour
         time_str = now.strftime("%A, %B %d, %Y — %I:%M %p")
 

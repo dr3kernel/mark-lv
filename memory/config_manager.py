@@ -1,3 +1,6 @@
+
+
+
 import sys
 from pathlib import Path
 
@@ -17,6 +20,9 @@ def ensure_config_dir() -> None:
 
 def config_exists() -> bool:
     return CONFIG_FILE.exists()
+
+
+
 
 def save_api_keys(gemini_api_key: str) -> None:
     _patch_config(gemini_api_key=gemini_api_key.strip())
@@ -99,6 +105,32 @@ def get_push_to_talk_enabled() -> bool:
 
 def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
+
+
+def get_clap_detector_enabled() -> bool:
+    """Whether local clap detector is active."""
+    return bool(load_api_keys().get("clap_detector_enabled", True))
+
+
+def save_clap_detector_enabled(enabled: bool) -> None:
+    _save_flag("clap_detector_enabled", bool(enabled))
+
+
+def get_clap_config() -> dict:
+    return load_api_keys().get("clap_config", {
+        "claps_needed": 2,
+        "volume_threshold": 0.28,
+        "min_interval_ms": 140.0,
+        "max_interval_ms": 850.0,
+        "cooldown_s": 3.0,
+    })
+
+
+def save_clap_config(cfg: dict) -> None:
+    current = load_api_keys()
+    existing = current.get("clap_config", {})
+    existing.update(cfg)
+    _patch_config(clap_config=existing)
 
 
 HUD_STYLES = ("face", "core")

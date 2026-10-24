@@ -20,20 +20,21 @@ EXPECTED_TOOLS = {
     "video_player",
     "weather_report",
     "web_search",
+    "window_manager",
     "youtube_video",
 }
 
 
-def test_discover_actions_discovers_17_tools():
+def test_discover_actions_discovers_all_tools():
     actions_dir = Path(__file__).resolve().parent.parent / "actions"
     registry = discover_actions(actions_dir)
 
     discovered_names = registry.names()
-    assert len(discovered_names) == 17, f"Expected 17 tools, got {len(discovered_names)}: {discovered_names}"
+    assert len(discovered_names) == 18, f"Expected 18 tools, got {len(discovered_names)}: {discovered_names}"
     assert discovered_names == EXPECTED_TOOLS
 
     decls = registry.get_tool_declarations()
-    assert len(decls) == 17
+    assert len(decls) == 18
     for decl in decls:
         assert "name" in decl
         assert "description" in decl

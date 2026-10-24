@@ -10,15 +10,43 @@ import subprocess
 import threading
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from core import task_manager
+from core.task_manager import TaskState
 
-from playwright.async_api import (
-    async_playwright,
-    BrowserContext,
-    Page,
-    Playwright,
-    TimeoutError as PlaywrightTimeout,
-)
+async_playwright = PlaywrightTimeout = None
+BrowserContext = Page = Playwright = object
+_PLAYWRIGHT_OK: bool | None = None
+
+def _ensure_playwright() -> bool:
+    global async_playwright, BrowserContext, Page, Playwright, PlaywrightTimeout, _PLAYWRIGHT_OK
+    if _PLAYWRIGHT_OK is not None:
+        return _PLAYWRIGHT_OK
+    try:
+        from playwright.async_api import (
+            async_playwright as _ap,
+            BrowserContext as _bc,
+            Page as _p,
+            Playwright as _pw,
+            TimeoutError as _to,
+        )
+        async_playwright = _ap
+        BrowserContext = _bc
+        Page = _p
+        Playwright = _pw
+        PlaywrightTimeout = _to
+        _PLAYWRIGHT_OK = True
+    except ImportError:
+        async_playwright = BrowserContext = Page = Playwright = PlaywrightTimeout = None
+        _PLAYWRIGHT_OK = False
+    return _PLAYWRIGHT_OK
+
+def __getattr__(name: str):
+    if name == "_PLAYWRIGHT_OK":
+        return _ensure_playwright()
+    if name in ("async_playwright", "BrowserContext", "Page", "Playwright", "PlaywrightTimeout"):
+        _ensure_playwright()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 _OS = platform.system()   # "Windows" | "Darwin" | "Linux"
 
 def _normalize_url(url: str) -> str:
@@ -485,17 +513,46 @@ class _BrowserSession:
         self._loop.run_forever()
 
     async def _async_init(self):
+        _ensure_playwright()
         self._pw = await async_playwright().start()
 
+    def is_alive(self) -> bool:
+        """Check if the session thread, loop, and browser context are all alive and open."""
+        if not self._thread or not self._thread.is_alive():
+            return False
+        if not self._loop or not self._loop.is_running():
+            return False
+        if self._context is None:
+            return True
+        try:
+            if hasattr(self._context, "is_closed") and self._context.is_closed():
+                return False
+            if hasattr(self._context, "pages"):
+                pages = self._context.pages
+                if not pages or all(getattr(p, "is_closed", lambda: False)() for p in pages):
+                    return False
+            return True
+        except Exception:
+            return False
+
     def run(self, coro, timeout: int = 60) -> str:
-        if not self._loop:
+        if not self._loop or not self._loop.is_running():
             raise RuntimeError(f"Session for '{self.browser_name}' not started.")
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result(timeout=timeout)
 
     def close(self):
-        if self._loop:
-            asyncio.run_coroutine_threadsafe(self._async_close(), self._loop).result(10)
+        if self._loop and self._loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._async_close(), self._loop)
+                fut.result(timeout=5)
+            except Exception:
+                pass
+            try:
+                self._loop.call_soon_threadsafe(self._loop.stop)
+            except Exception:
+                pass
+        self._context = self._page = None
 
     async def _async_close(self):
         if self._context:
@@ -523,10 +580,13 @@ class _BrowserSession:
     async def _launch(self):
         """
         Launches the browser with the real user profile.
-        Does nothing if the context is already open.
+        Does nothing if the context is already open and alive.
         """
         if self._context is not None:
-            return
+            if hasattr(self._context, "is_closed") and self._context.is_closed():
+                self._context = self._page = None
+            else:
+                return
 
         if self._spec is None:
             raise RuntimeError(
@@ -640,10 +700,14 @@ class _BrowserSession:
         return self._page
 
     async def go_to(self, url: str) -> str:
-
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
         url      = _normalize_url(url)
         page     = await self._get_page()
         prev_url = page.url
+
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
 
         async def _do_goto(p: Page) -> str:
             """Attempt navigation and return the resulting URL (may still be blank)."""
@@ -658,6 +722,9 @@ class _BrowserSession:
 
         result_url = await _do_goto(page)
 
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
+
         if result_url in ("about:blank", "", None, prev_url) and prev_url in ("about:blank", "", None):
             print(f"[Browser] Still blank after goto — retrying on new tab: {url}")
             try:
@@ -667,11 +734,16 @@ class _BrowserSession:
             except Exception as e:
                 print(f"[Browser] New-tab retry failed: {e}")
 
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
+
         if result_url and result_url not in ("about:blank", "", None):
             return f"Opened: {result_url}"
         return f"Could not open: {url}"
 
     async def search(self, query: str, engine: str = "google") -> str:
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
         base = _SEARCH_ENGINES.get(engine.lower(), _SEARCH_ENGINES["google"])
         return await self.go_to(base + query.replace(" ", "+"))
 
@@ -735,6 +807,9 @@ class _BrowserSession:
         page    = await self._get_page()
         results = []
         for selector, value in fields.items():
+            if task_manager.is_cancelled():
+                results.append(f"cancelled {selector}")
+                break
             try:
                 el = page.locator(selector).first
                 await el.clear()
@@ -791,23 +866,50 @@ class _BrowserSession:
         return f"Could not find input: '{description}'"
 
     async def new_tab(self, url: str = "") -> str:
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
         page = await self._get_page()
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
         ctx  = page.context
         new  = await ctx.new_page()
         self._page = new
+
+        from core import undo
+        undo.register_tab_opened(
+            browser=self.browser_name,
+            page=new,
+            close_fn=lambda p=new, s=self: s.run(s.close_specific_tab(p)),
+            url=url,
+        )
+
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
+
         if url:
             return await self.go_to(url)
         return "New tab opened."
 
-    async def close_tab(self) -> str:
-        page = self._page
-        if page and not page.is_closed():
-            ctx   = page.context
-            await page.close()
-            pages = ctx.pages
-            self._page = pages[-1] if pages else None
+    async def close_specific_tab(self, page_target=None) -> str:
+        target = page_target or self._page
+        if target is None:
+            return "No active tab to close."
+        if hasattr(target, "is_closed") and target.is_closed():
+            return "Tab was already closed."
+        ctx = getattr(target, "context", None)
+        await target.close()
+        # Verify closure result:
+        is_closed = target.is_closed() if hasattr(target, "is_closed") else True
+        if is_closed:
+            if ctx and hasattr(ctx, "pages"):
+                pages = ctx.pages
+                if self._page == target:
+                    self._page = pages[-1] if pages else None
             return "Tab closed."
-        return "No active tab to close."
+        return "Failed to close tab."
+
+    async def close_tab(self) -> str:
+        return await self.close_specific_tab(self._page)
 
     async def screenshot(self, path: str = None) -> str:
         page = await self._get_page()
@@ -856,12 +958,31 @@ class _SessionRegistry:
         self._last_native_url: str                        = ""
 
     def has(self, browser_name: str | None = None) -> bool:
-        """Is there an active automation session for this browser (or any)?"""
+        """Is there an active alive automation session for this browser (or any)?"""
         with self._lock:
             if not browser_name:
-                return bool(self._sessions)
+                for name, s in list(self._sessions.items()):
+                    if s.is_alive():
+                        return True
+                    else:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                        self._sessions.pop(name, None)
+                return False
             name = _ALIASES.get(browser_name.lower().strip(), browser_name.lower().strip())
-            return name in self._sessions
+            sess = self._sessions.get(name)
+            if sess:
+                if sess.is_alive():
+                    return True
+                else:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                    self._sessions.pop(name, None)
+            return False
 
     def note_native_url(self, url: str) -> None:
         self._last_native_url = url
@@ -873,12 +994,22 @@ class _SessionRegistry:
 
     def _get_or_create(self, browser_name: str) -> _BrowserSession:
         with self._lock:
-            if browser_name not in self._sessions:
+            sess = self._sessions.get(browser_name)
+            if sess is not None and not sess.is_alive():
+                print(f"[Registry] Discarding dead session for '{browser_name}' before creating new.")
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+                self._sessions.pop(browser_name, None)
+                sess = None
+
+            if sess is None:
                 sess = _BrowserSession(browser_name)
                 sess.start()
                 self._sessions[browser_name] = sess
                 print(f"[Registry] New session: {browser_name}")
-            return self._sessions[browser_name]
+            return sess
 
     def get(self, browser_name: str | None = None) -> _BrowserSession:
         if not browser_name:
@@ -930,134 +1061,233 @@ class _SessionRegistry:
 
 _registry = _SessionRegistry()
 
+
+def get_open_pages_count() -> int:
+    """Return total number of open pages/tabs across all active browser contexts."""
+    try:
+        count = 0
+        with _registry._lock:
+            sessions = list(_registry._sessions.values())
+        for sess in sessions:
+            ctx = getattr(sess, "_context", None)
+            if ctx and hasattr(ctx, "pages"):
+                count += len(ctx.pages)
+        return count
+    except Exception:
+        return 0
+
+def _is_session_broken_error(err: Exception) -> bool:
+    if err is None:
+        return False
+    msg = str(err).lower()
+    return any(indicator in msg for indicator in (
+        "target page, context or browser has been closed",
+        "browser has been closed",
+        "target closed",
+        "connection closed",
+        "channel closed",
+        "session closed",
+        "protocol error",
+        "browser closed",
+        "closed pipe",
+        "broken pipe",
+        "connection reset",
+        "target crashed",
+        "session not started",
+    )) or (isinstance(err, RuntimeError) and "not started" in msg)
+
+
+def _run_action_with_recovery(
+    sess: _BrowserSession,
+    action_coro_fn: Callable[[_BrowserSession], Any],
+    action_name: str,
+    target_browser: str | None = None,
+) -> str:
+    target_name = target_browser or sess.browser_name
+    if task_manager.is_cancelled():
+        return "Browser action cancelled."
+
+    try:
+        if not sess.is_alive():
+            raise RuntimeError(f"Session for '{sess.browser_name}' is not alive.")
+        res = sess.run(action_coro_fn(sess))
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
+        return str(res)
+    except concurrent.futures.TimeoutError:
+        return f"Browser action '{action_name}' timed out (60s)."
+    except Exception as e:
+        if task_manager.is_cancelled():
+            return "Browser action cancelled."
+
+        # Check if the session is broken and auto-recover by relaunching once without duplicates
+        if _is_session_broken_error(e) or not sess.is_alive():
+            print(f"[Browser] ⚠️ Session for '{target_name}' broken ({e}). Auto-recovering (relaunching once)...")
+            _registry.close_one(target_name)
+            try:
+                new_sess = _registry.get(target_name)
+                res = new_sess.run(action_coro_fn(new_sess))
+                if task_manager.is_cancelled():
+                    return "Browser action cancelled."
+                return str(res)
+            except concurrent.futures.TimeoutError:
+                return f"Browser action '{action_name}' timed out (60s)."
+            except Exception as e2:
+                if task_manager.is_cancelled():
+                    return "Browser action cancelled."
+                err_msg = str(e2)
+                if _is_session_broken_error(e2):
+                    return f"Browser error ({action_name}): Chrome/Edge fechado ou sessão caída ({err_msg})."
+                return f"Browser error ({action_name}): {err_msg}"
+
+        err_msg = str(e)
+        if "cancel" in err_msg.lower() and not task_manager.is_cancelled():
+            return f"Browser error ({action_name}): sessão caída ou desconexão do navegador."
+        return f"Browser error ({action_name}): {err_msg}"
+
+
 def browser_control(
     parameters:    dict = None,
     response=None,
     player=None,
     session_memory=None,
 ) -> str:
+    if not _ensure_playwright():
+        return "Controle de navegador indisponível no celular (Playwright não instalado)."
     params  = parameters or {}
     action  = params.get("action", "").lower().strip()
     browser = params.get("browser", "").lower().strip() or None
     result  = "Unknown action."
 
-    if action == "switch":
-        target = browser or params.get("target", "").lower().strip()
-        result = _registry.switch(target) if target else "Please specify a browser."
-        _log(player, result)
-        return result
+    if task_manager.is_cancelled():
+        return "Browser action cancelled."
 
-    if action == "list_browsers":
-        result = _registry.list_sessions()
-        _log(player, result)
-        return result
+    task = task_manager.get_active_task()
+    created_local_task = False
+    if task is None or task.state not in (TaskState.PENDING, TaskState.RUNNING):
+        task = task_manager.create_task(name=f"browser_control_{action}", steps=[action])
+        task.start()
+        created_local_task = True
+    elif task.is_cancelled():
+        return "Browser action cancelled."
 
-    if action == "close_all":
-        result = _registry.close_all()
-        _log(player, result)
-        return result
-
-    if action == "close":
-        target = browser or _registry._active_browser
-        result = _registry.close_one(target) if target else "No browser specified."
-        _log(player, result)
-        return result
-
-    # ── Navigation is ALWAYS native ──────────────────────────────────────────
-    # go_to / search / new_tab open the site in the user's own browser —
-    # their own profile, logged-in accounts and start page; exactly as if the
-    # user had opened it themselves. A controlled window with about:blank never
-    # opens here. The only exception: if an automation flow is already running,
-    # navigation continues in that window (so multi-step tasks aren't split).
-    if action in ("go_to", "search", "new_tab"):
-        if _registry.has(browser):
-            sess = _registry.get(browser)
-            try:
-                if action == "search":
-                    result = sess.run(sess.search(params.get("query", ""),
-                                                  params.get("engine", "google")))
-                elif action == "new_tab":
-                    result = sess.run(sess.new_tab(params.get("url", "")))
-                else:
-                    result = sess.run(sess.go_to(params.get("url", "")))
-            except concurrent.futures.TimeoutError:
-                result = f"Browser action '{action}' timed out (60s)."
-            except Exception as e:
-                result = f"Browser error ({action}): {e}"
+    try:
+        if action == "switch":
+            target = browser or params.get("target", "").lower().strip()
+            result = _registry.switch(target) if target else "Please specify a browser."
             _log(player, result)
             return result
 
-        if action == "search":
-            base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
-                                          _SEARCH_ENGINES["google"])
-            nav_url = base + params.get("query", "").replace(" ", "+")
-        else:
-            nav_url = params.get("url", "").strip()
+        if action == "list_browsers":
+            result = _registry.list_sessions()
+            _log(player, result)
+            return result
 
-        result = _open_native(nav_url, browser)
-        if result.startswith("Opened") and nav_url:
-            _registry.note_native_url(_normalize_url(nav_url))
-        _log(player, result)
-        return result
+        if action == "close_all":
+            result = _registry.close_all()
+            _log(player, result)
+            return result
 
-    # ── Interactive actions (click/type/read…) ───────────────────────────────
-    # These require a physically controllable browser; the automation window
-    # only opens here, and as soon as it opens it goes to the user's last
-    # navigated page — it doesn't sit on a blank page.
-    try:
-        sess = _registry.get(browser)
-    except Exception as e:
-        result = f"Could not start browser session: {e}"
-        _log(player, result)
-        return result
+        if action == "close":
+            target = browser or _registry._active_browser
+            result = _registry.close_one(target) if target else "No browser specified."
+            _log(player, result)
+            return result
 
-    try:
-        last = _registry.pop_native_url()
-        if last:
-            try:
+        # ── Navigation is ALWAYS native ──────────────────────────────────────────
+        # go_to / search / new_tab open the site in the user's own browser —
+        # their own profile, logged-in accounts and start page; exactly as if the
+        # user had opened it themselves. A controlled window with about:blank never
+        # opens here. The only exception: if an automation flow is already running,
+        # navigation continues in that window (so multi-step tasks aren't split).
+        if action in ("go_to", "search", "new_tab"):
+            if _registry.has(browser):
+                sess = _registry.get(browser)
+                def _do_nav(s: _BrowserSession):
+                    if action == "search":
+                        return s.search(params.get("query", ""),
+                                      params.get("engine", "google"))
+                    elif action == "new_tab":
+                        return s.new_tab(params.get("url", ""))
+                    else:
+                        return s.go_to(params.get("url", ""))
+
+                result = _run_action_with_recovery(sess, _do_nav, action, browser)
+                _log(player, result)
+                return result
+
+            if action == "search":
+                base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
+                                              _SEARCH_ENGINES["google"])
+                nav_url = base + params.get("query", "").replace(" ", "+")
+            else:
+                nav_url = params.get("url", "").strip()
+
+            result = _open_native(nav_url, browser)
+            if result.startswith("Opened") and nav_url:
+                _registry.note_native_url(_normalize_url(nav_url))
+            _log(player, result)
+            return result
+
+        # ── Interactive actions (click/type/read…) ───────────────────────────────
+        try:
+            sess = _registry.get(browser)
+        except Exception as e:
+            result = f"Could not start browser session: {e}"
+            _log(player, result)
+            return result
+
+        try:
+            last = _registry.pop_native_url()
+            if last:
                 sess.run(sess.go_to(last))
-            except Exception as e:
-                print(f"[Browser] Could not resume last page ({last}): {e}")
+        except Exception as e:
+            print(f"[Browser] Could not resume last page: {e}")
 
-        if action == "click":
-            result = sess.run(sess.click(params.get("selector"), params.get("text")))
-        elif action == "type":
-            result = sess.run(sess.type_text(
-                params.get("selector"), params.get("text", ""), params.get("clear_first", True)))
-        elif action == "scroll":
-            result = sess.run(sess.scroll(params.get("direction", "down"), int(params.get("amount", 500))))
-        elif action == "fill_form":
-            result = sess.run(sess.fill_form(params.get("fields", {})))
-        elif action == "smart_click":
-            result = sess.run(sess.smart_click(params.get("description", "")))
-        elif action == "smart_type":
-            result = sess.run(sess.smart_type(params.get("description", ""), params.get("text", "")))
-        elif action == "get_text":
-            result = sess.run(sess.get_text())
-        elif action == "get_url":
-            result = sess.run(sess.get_url())
-        elif action == "press":
-            result = sess.run(sess.press(params.get("key", "Enter")))
-        elif action == "close_tab":
-            result = sess.run(sess.close_tab())
-        elif action == "screenshot":
-            result = sess.run(sess.screenshot(params.get("path")))
-        elif action == "back":
-            result = sess.run(sess.back())
-        elif action == "forward":
-            result = sess.run(sess.forward())
-        elif action == "reload":
-            result = sess.run(sess.reload())
-        else:
-            result = f"Unknown browser action: '{action}'"
+        def _do_interactive(s: _BrowserSession):
+            if action == "click":
+                return s.click(params.get("selector"), params.get("text"))
+            elif action == "type":
+                return s.type_text(
+                    params.get("selector"), params.get("text", ""), params.get("clear_first", True))
+            elif action == "scroll":
+                return s.scroll(params.get("direction", "down"), int(params.get("amount", 500)))
+            elif action == "fill_form":
+                return s.fill_form(params.get("fields", {}))
+            elif action == "smart_click":
+                return s.smart_click(params.get("description", ""))
+            elif action == "smart_type":
+                return s.smart_type(params.get("description", ""), params.get("text", ""))
+            elif action == "get_text":
+                return s.get_text()
+            elif action == "get_url":
+                return s.get_url()
+            elif action == "press":
+                return s.press(params.get("key", "Enter"))
+            elif action == "close_tab":
+                return s.close_tab()
+            elif action == "screenshot":
+                return s.screenshot(params.get("path"))
+            elif action == "back":
+                return s.back()
+            elif action == "forward":
+                return s.forward()
+            elif action == "reload":
+                return s.reload()
+            else:
+                return f"Unknown browser action: '{action}'"
 
-    except concurrent.futures.TimeoutError:
-        result = f"Browser action '{action}' timed out (60s)."
-    except Exception as e:
-        result = f"Browser error ({action}): {e}"
+        result = _run_action_with_recovery(sess, _do_interactive, action, browser)
+        _log(player, result)
+        return result
 
-    _log(player, result)
-    return result
+    finally:
+        if created_local_task and task:
+            if task_manager.is_cancelled() or (isinstance(result, str) and result.strip().lower() in ("browser action cancelled.", "action cancelled.")):
+                task.cancel(str(result)[:100])
+            else:
+                task.complete(str(result)[:100])
+            task_manager.clear_active_task(task.id)
 
 
 def _log(player, text: str):

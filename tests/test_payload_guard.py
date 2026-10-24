@@ -169,12 +169,13 @@ def test_dashboard_command_rejects_invalid_types_and_missing_content(client):
     assert r4.json()["ok"] is True
 
 
-def test_dashboard_websocket_rejects_giant_frames(client):
+def test_dashboard_websocket_rejects_giant_frames(client, test_dashboard):
     """
     WebSocket endpoints (/ws/phone-audio and /ws) must reject frames exceeding limits.
     """
     # 1. /ws/phone-audio rejecting giant binary audio frame (> 32 KB)
-    with client.websocket_connect("/ws/phone-audio?token=test_auth_token_12345") as ws:
+    audio_ticket = test_dashboard._create_ticket("test_auth_token_12345", scope="phone-audio")
+    with client.websocket_connect(f"/ws/phone-audio?ticket={audio_ticket}") as ws:
         # Normal audio frame (1024 bytes) accepted
         ws.send_bytes(b"\x00" * 1024)
 
@@ -184,7 +185,8 @@ def test_dashboard_websocket_rejects_giant_frames(client):
         # Should not crash the server
 
     # 2. /ws rejecting giant or malformed JSON command frame
-    with client.websocket_connect("/ws?token=test_auth_token_12345") as ws:
+    ws_ticket = test_dashboard._create_ticket("test_auth_token_12345", scope="ws")
+    with client.websocket_connect(f"/ws?ticket={ws_ticket}") as ws:
         # Invalid frame type or oversized text
         ws.send_text("MALFORMED NOT JSON {[[")
         # Valid JSON but missing required fields

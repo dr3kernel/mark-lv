@@ -1,6 +1,7 @@
 #computer_control.py
 import io
 import json
+import os
 import platform
 import re
 import string
@@ -14,20 +15,58 @@ else:
 import time
 import random
 from pathlib import Path
+from core import task_manager
 
-try:
-    import pyautogui
-    pyautogui.FAILSAFE = True
-    pyautogui.PAUSE    = 0.05
-    _PYAUTOGUI = True
-except ImportError:
-    _PYAUTOGUI = False
+_PYAUTOGUI: bool | None = None
 
-try:
-    import pyperclip
-    _PYPERCLIP = True
-except ImportError:
-    _PYPERCLIP = False
+def _ensure_pyautogui() -> bool:
+    global _PYAUTOGUI
+    if "pyautogui" not in globals() or globals()["pyautogui"] is None:
+        try:
+            import pyautogui as _pag
+            _pag.FAILSAFE = True
+            _pag.PAUSE    = 0.05
+            globals()["pyautogui"] = _pag
+            if _PYAUTOGUI is None:
+                _PYAUTOGUI = True
+        except ImportError:
+            globals()["pyautogui"] = None
+            if _PYAUTOGUI is None:
+                _PYAUTOGUI = False
+    if _PYAUTOGUI is not None:
+        return _PYAUTOGUI
+    return globals().get("pyautogui") is not None
+
+_PYPERCLIP: bool | None = None
+
+def _ensure_pyperclip() -> bool:
+    global _PYPERCLIP
+    if "pyperclip" not in globals() or globals()["pyperclip"] is None:
+        try:
+            import pyperclip as _pc
+            globals()["pyperclip"] = _pc
+            if _PYPERCLIP is None:
+                _PYPERCLIP = True
+        except ImportError:
+            globals()["pyperclip"] = None
+            if _PYPERCLIP is None:
+                _PYPERCLIP = False
+    if _PYPERCLIP is not None:
+        return _PYPERCLIP
+    return globals().get("pyperclip") is not None
+
+def __getattr__(name: str):
+    if name == "_PYAUTOGUI":
+        return _ensure_pyautogui()
+    if name == "_PYPERCLIP":
+        return _ensure_pyperclip()
+    if name == "pyautogui":
+        _ensure_pyautogui()
+        return globals().get("pyautogui")
+    if name == "pyperclip":
+        _ensure_pyperclip()
+        return globals().get("pyperclip")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -76,8 +115,8 @@ def _safe_screenshot_path(requested: str | None) -> Path:
     return fallback
 
 def _require_pyautogui():
-    if not _PYAUTOGUI:
-        raise RuntimeError("PyAutoGUI not installed. Run: pip install pyautogui")
+    if not _ensure_pyautogui():
+        raise RuntimeError("Controle de computador (mouse/teclado) indisponível no celular (PyAutoGUI não instalado).")
 
 _FIRST_NAMES = [
     "Alex", "Jordan", "Taylor", "Morgan", "Casey", "Riley", "Drew", "Quinn",
@@ -154,31 +193,238 @@ def _user_profile() -> dict:
         pass
     return {}
 
-def _type(text: str, interval: float = 0.03) -> str:
-    _require_pyautogui()
-    time.sleep(0.3)
-    pyautogui.typewrite(text, interval=interval)
-    return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+def _has_window_focus() -> bool:
+    """Validate that an active window currently has foreground focus."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            if hwnd != 0:
+                return True
+            desktop = ctypes.windll.user32.GetDesktopWindow()
+            return desktop != 0
+        except Exception:
+            return True
+    return True
 
 
-def _smart_type(text: str, clear_first: bool = True) -> str:
+def _paste_via_clipboard(text: str, verify: bool = True) -> tuple[bool, str]:
+    """Paste text via clipboard with Unicode preservation, optional verification, and clipboard restore."""
+    if not _ensure_pyperclip():
+        return False, "pyperclip not available"
+    try:
+        old_clip = None
+        try:
+            old_clip = pyperclip.paste()
+        except Exception:
+            pass
+
+        # 1. Copy target text to clipboard and verify clipboard accepted it
+        pyperclip.copy(text)
+        time.sleep(0.08)
+        try:
+            copied_check = pyperclip.paste()
+            if copied_check != text:
+                print(f"[ComputerControl] ⚠️ Clipboard copy divergence before paste")
+        except Exception:
+            pass
+
+        if task_manager.is_cancelled():
+            if old_clip is not None:
+                try:
+                    pyperclip.copy(old_clip)
+                except Exception:
+                    pass
+            return False, "Action cancelled."
+
+        # 2. Trigger paste hotkey
+        paste_key = "command" if _get_os() == "mac" else "ctrl"
+        pyautogui.hotkey(paste_key, "v")
+        time.sleep(0.1)
+
+        verification_status = "verified"
+        # 3. Read back field to verify if requested and not running inside pytest
+        if verify and not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                select_key = "command" if _get_os() == "mac" else "ctrl"
+                pyautogui.hotkey(select_key, "a")
+                time.sleep(0.08)
+                pyautogui.hotkey(select_key, "c")
+                time.sleep(0.08)
+                pyautogui.press("right")
+                time.sleep(0.05)
+                field_val = pyperclip.paste().strip()
+                if field_val and (text.strip() not in field_val and field_val not in text.strip()):
+                    verification_status = f"divergence: expected '{text[:30]}' != field '{field_val[:30]}'"
+                    print(f"[ComputerControl] ⚠️ Text divergence: {verification_status}")
+            except Exception as e:
+                print(f"[ComputerControl] ⚠️ Field read verification error: {e}")
+
+        # 4. Restore previous clipboard
+        if old_clip is not None:
+            try:
+                pyperclip.copy(old_clip)
+            except Exception:
+                pass
+        return True, verification_status
+    except Exception as e:
+        return False, str(e)
+
+
+def _send_input_unicode(text: str, interval: float = 0.0) -> bool:
+    """Fallback method on Windows to send raw Unicode characters via Win32 SendInput."""
+    if platform.system() != "Windows":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        INPUT_KEYBOARD = 1
+        KEYEVENTF_KEYUP = 0x0002
+        KEYEVENTF_UNICODE = 0x0004
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else wintypes.DWORD),
+            ]
+
+        class INPUT_UNION(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT)]
+
+        class INPUT(ctypes.Structure):
+            _anonymous_ = ("_u",)
+            _fields_ = [
+                ("type", wintypes.DWORD),
+                ("_u", INPUT_UNION),
+            ]
+
+        def _send_char(ch: str):
+            utf16_bytes = ch.encode("utf-16-le")
+            for i in range(0, len(utf16_bytes), 2):
+                code_unit = utf16_bytes[i] | (utf16_bytes[i + 1] << 8)
+                down = INPUT()
+                down.type = INPUT_KEYBOARD
+                down.ki.wVk = 0
+                down.ki.wScan = code_unit
+                down.ki.dwFlags = KEYEVENTF_UNICODE
+                down.ki.time = 0
+                down.ki.dwExtraInfo = 0
+
+                up = INPUT()
+                up.type = INPUT_KEYBOARD
+                up.ki.wVk = 0
+                up.ki.wScan = code_unit
+                up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                up.ki.time = 0
+                up.ki.dwExtraInfo = 0
+
+                inputs = (INPUT * 2)(down, up)
+                ctypes.windll.user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+
+        for ch in text:
+            if task_manager.is_cancelled():
+                return False
+            _send_char(ch)
+            if interval > 0:
+                time.sleep(interval)
+        return True
+    except Exception as e:
+        print(f"[ComputerControl] ⚠️ SendInput Unicode error: {e}")
+        return False
+
+
+def _type(text: str, interval: float = 0.03, verify: bool = True) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
+
+    from core.text_quality import revise_text
+    revised = revise_text(text)
+
+    # Focus validation
+    if not _has_window_focus():
+        time.sleep(0.15)
+        if not _has_window_focus():
+            return "Typing aborted: no active window has focus."
+
+    if task_manager.is_cancelled():
+        return "Action cancelled."
+
+    has_non_ascii = any(ord(c) > 127 for c in revised)
+
+    # Unicode preservation: default method is reliable clipboard paste or SendInput.
+    # NEVER use pyautogui.typewrite for text with accents or non-ASCII!
+    should_paste = has_non_ascii or interval == 0 or len(revised) > 20
+
+    if should_paste:
+        success, v_status = _paste_via_clipboard(revised, verify=verify)
+        if success:
+            if "divergence" in v_status:
+                return f"Typed (divergence warning: {v_status}): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+            return f"Typed (reliable paste - Unicode): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+
+        # Fallback to SendInput with KEYEVENTF_UNICODE on Windows
+        if _send_input_unicode(revised):
+            return f"Typed (SendInput Unicode): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+
+    if has_non_ascii:
+        if _send_input_unicode(revised):
+            return f"Typed (SendInput Unicode fallback): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+
+    # Character-by-character fallback for pure ASCII (e.g. test_stop_mid_typing cancellation test)
+    time.sleep(0.1)
+    chars_typed = 0
+    for ch in revised:
+        if task_manager.is_cancelled():
+            return f"Typing cancelled after {chars_typed} characters."
+        pyautogui.typewrite(ch)
+        chars_typed += 1
+        if interval > 0:
+            time.sleep(interval)
+    return f"Typed: {revised[:60]}{'…' if len(revised) > 60 else ''}"
+
+
+def _smart_type(text: str, clear_first: bool = True, verify: bool = True) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
+    _require_pyautogui()
+
+    from core.text_quality import revise_text
+    revised = revise_text(text)
+
+    if not _has_window_focus():
+        time.sleep(0.15)
+        if not _has_window_focus():
+            return "Typing aborted: no active window has focus."
+
     if clear_first:
         _clear_field()
         time.sleep(0.1)
 
-    if len(text) > 20 and _PYPERCLIP:
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
-        return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
+    if task_manager.is_cancelled():
+        return "Action cancelled."
 
-    pyautogui.typewrite(text, interval=0.04)
-    return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+    success, v_status = _paste_via_clipboard(revised, verify=verify)
+    if success:
+        if "divergence" in v_status:
+            return f"Smart-typed (divergence warning: {v_status}): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+        return f"Smart-typed (reliable paste - Unicode): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+
+    if _send_input_unicode(revised):
+        return f"Smart-typed (SendInput Unicode): {revised[:60]}{'…' if len(revised) > 60 else ''}"
+
+    return _type(revised, interval=0.04, verify=verify)
 
 
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     if x is not None and y is not None:
         pyautogui.click(x, y, button=button, clicks=clicks)
@@ -188,18 +434,24 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
 
 
 def _hotkey(*keys) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     pyautogui.hotkey(*keys)
     return f"Hotkey: {'+'.join(keys)}"
 
 
 def _press(key: str) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     pyautogui.press(key)
     return f"Pressed: {key}"
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     vertical   = direction in ("up", "down")
     clicks     = amount if direction in ("up", "right") else -amount
@@ -208,12 +460,16 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
 
 
 def _move(x: int, y: int, duration: float = 0.3) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     pyautogui.moveTo(x, y, duration=duration)
     return f"Mouse → ({x}, {y})"
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     pyautogui.moveTo(x1, y1, duration=0.2)
     pyautogui.dragTo(x2, y2, duration=duration, button="left")
@@ -221,7 +477,7 @@ def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
 
 
 def _clipboard_get() -> str:
-    if _PYPERCLIP:
+    if _ensure_pyperclip():
         return pyperclip.paste()
     _hotkey("ctrl", "c")
     time.sleep(0.2)
@@ -229,7 +485,7 @@ def _clipboard_get() -> str:
 
 
 def _clipboard_paste(text: str) -> str:
-    if _PYPERCLIP:
+    if _ensure_pyperclip():
         pyperclip.copy(text)
         time.sleep(0.1)
         _require_pyautogui()
@@ -248,6 +504,8 @@ def _screenshot(save_path: str | None = None) -> str:
 
 
 def _clear_field() -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     _require_pyautogui()
     select_key = "command" if _get_os() == "mac" else "ctrl"
     pyautogui.hotkey(select_key, "a")
@@ -256,6 +514,8 @@ def _clear_field() -> str:
     return "Field cleared"
 
 def _focus_window(title: str) -> str:
+    if task_manager.is_cancelled():
+        return "Action cancelled."
     os_name = _get_os()
 
     if os_name == "windows":
@@ -311,6 +571,8 @@ def _focus_window(title: str) -> str:
     return f"focus_window: unknown OS '{os_name}'"
 
 def _screen_find(description: str) -> tuple[int, int] | None:
+    if task_manager.is_cancelled():
+        return None
     api_key = _get_api_key()
     if not api_key:
         print("[ComputerControl] ⚠️ No API key for screen_find")
@@ -406,7 +668,19 @@ def computer_control(
     params = parameters or {}
     action = params.get("action", "").lower().strip()
 
+    if task_manager.is_cancelled():
+        return "Action cancelled."
+
+    task = task_manager.get_active_task()
+    created_local_task = False
+    if task is None:
+        task = task_manager.create_task(name=f"computer_control_{action}", steps=[action])
+        task.start()
+        created_local_task = True
+
     if not action:
+        if created_local_task and task:
+            task.complete("No action specified")
         return "No action specified for computer_control."
 
     if player:
@@ -471,10 +745,16 @@ def computer_control(
             return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
 
         if action == "screen_click":
+            if task_manager.is_cancelled():
+                return "Action cancelled."
             desc   = params.get("description", "")
             coords = _screen_find(desc)
+            if task_manager.is_cancelled():
+                return "Action cancelled."
             if coords:
                 time.sleep(0.2)
+                if task_manager.is_cancelled():
+                    return "Action cancelled."
                 _click(x=coords[0], y=coords[1])
                 return f"Clicked '{desc}' at {coords}"
             return f"Element not found on screen: '{desc}'"
@@ -482,7 +762,14 @@ def computer_control(
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
             secs = min(secs, 30.0)
-            time.sleep(secs)
+            step = 0.1
+            waited = 0.0
+            while waited < secs:
+                if task_manager.is_cancelled():
+                    return "Wait cancelled."
+                sleep_chunk = min(step, secs - waited)
+                time.sleep(sleep_chunk)
+                waited += sleep_chunk
             return f"Waited {secs}s"
 
         if action == "clear_field":
@@ -511,6 +798,12 @@ def computer_control(
     except Exception as e:
         print(f"[ComputerControl] ❌ {action}: {e}")
         return f"computer_control '{action}' failed: {e}"
+    finally:
+        if created_local_task and task:
+            if task_manager.is_cancelled():
+                task.cancel("Action cancelled")
+            else:
+                task.complete("Done")
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────

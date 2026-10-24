@@ -29,6 +29,7 @@ def test_gitignore_contains_quarantine_and_backups():
         "memory/*.bak*",
         "memory/*.pre_encrypt.bak",
         "memory/*.enc",
+        "memory/briefing_cache.json",
         "logs/",
     ]
 
@@ -221,3 +222,78 @@ def test_memory_quarantine_typed_exception_corrupted_vs_wrong_password(tmp_path,
     assert memory_manager.is_degraded_mode()
     assert mem_file.exists(), "Valid encrypted file must remain in place on wrong password"
     assert len(list(quarantine_dir.glob("*"))) == 0, "Valid encrypted file must NOT be quarantined on wrong password"
+
+
+def test_dev_agent_file_path_traversal_prevention(tmp_path):
+    """
+    actions/dev_agent._safe_project_file_path must strictly confine file operations
+    within project_dir, preventing path traversal and external file writes.
+    """
+    from actions.dev_agent import _safe_project_file_path, _write_file
+    import pytest
+
+    project_dir = tmp_path / "project_root"
+    project_dir.mkdir()
+
+    external_dir = tmp_path / "external_zone"
+    external_dir.mkdir()
+    external_canary = external_dir / "canary.txt"
+    external_canary.write_text("ORIGINAL_CANARY", encoding="utf-8")
+
+    # 1. Traversal relative paths must raise PermissionError
+    escape_candidates = [
+        "../evil.py",
+        "../../evil.py",
+        "sub/../../evil.py",
+        "sub/../..",
+    ]
+    for esc in escape_candidates:
+        with pytest.raises(PermissionError):
+            _safe_project_file_path(project_dir, esc)
+
+    # 2. External absolute paths must raise PermissionError
+    abs_candidates = [
+        str(external_canary),
+        "C:/Windows/System32/drivers/etc/hosts",
+        "/etc/passwd",
+    ]
+    for abs_path in abs_candidates:
+        with pytest.raises(PermissionError):
+            _safe_project_file_path(project_dir, abs_path)
+
+    # 3. Invalid / empty / root paths must be rejected
+    with pytest.raises(ValueError):
+        _safe_project_file_path(project_dir, "")
+    with pytest.raises(ValueError):
+        _safe_project_file_path(project_dir, "test\x00.py")
+    with pytest.raises(PermissionError):
+        _safe_project_file_path(project_dir, ".")
+
+    # 4. Legitimate relative paths inside project_dir must be accepted
+    legit_file = _safe_project_file_path(project_dir, "main.py")
+    assert legit_file == (project_dir / "main.py").resolve()
+    assert legit_file.is_relative_to(project_dir.resolve())
+
+    legit_sub = _safe_project_file_path(project_dir, "utils/helpers.py")
+    assert legit_sub == (project_dir / "utils" / "helpers.py").resolve()
+    assert legit_sub.is_relative_to(project_dir.resolve())
+
+    legit_nested = _safe_project_file_path(project_dir, "core/sub/module.py")
+    assert legit_nested == (project_dir / "core" / "sub" / "module.py").resolve()
+    assert legit_nested.is_relative_to(project_dir.resolve())
+
+    # 5. End-to-end: _write_file must reject path traversal before calling model
+    # and MUST NOT overwrite or create files in external_dir
+    file_info_evil = {"path": "../external_zone/canary.txt"}
+    with pytest.raises(PermissionError):
+        _write_file(
+            file_info=file_info_evil,
+            project_description="Test",
+            all_files=[file_info_evil],
+            language="python",
+            project_dir=project_dir,
+            already_written={},
+        )
+    # Canary must be untouched
+    assert external_canary.read_text(encoding="utf-8") == "ORIGINAL_CANARY"
+

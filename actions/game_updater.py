@@ -935,6 +935,8 @@ def _get_schedule_status() -> str:
 
 
 def game_updater(parameters: dict, player=None, speak=None) -> str:
+    if sys.platform != "win32":
+        return "Gerenciamento e atualização de jogos indisponível no celular (requer Windows)."
     p         = parameters or {}
     action    = p.get("action",    "update").lower().strip()
     platform  = p.get("platform",  "both").lower().strip()

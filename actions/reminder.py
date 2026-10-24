@@ -303,7 +303,13 @@ def reminder(
     except ValueError:
         return "I couldn't parse that date or time. Please use YYYY-MM-DD and HH:MM."
 
-    if target_dt <= datetime.now():
+    try:
+        from core.time_utils import get_local_now
+        local_now = get_local_now().replace(tzinfo=None)
+    except Exception:
+        local_now = datetime.now()
+
+    if target_dt <= local_now:
         return "That time has already passed — I can't set a reminder in the past."
 
     os_name    = _get_os()

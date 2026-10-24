@@ -6,7 +6,12 @@ import ctypes
 import platform
 import time
 
-import psutil
+try:
+    import psutil
+    _PSUTIL_OK = True
+except ImportError:
+    psutil = None
+    _PSUTIL_OK = False
 
 _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
@@ -111,6 +116,17 @@ def _get_cpu_temp() -> float:
 
 
 def get_system_status() -> dict:
+    if not _PSUTIL_OK or psutil is None:
+        return {
+            "cpu_percent": 0.0,
+            "ram_percent": 0.0,
+            "cpu_temp": None,
+            "status": "Monitoramento de hardware indisponível no celular.",
+            "battery_percent": None,
+            "battery_plugged": None,
+            "uptime": "N/A",
+            "process_count": 0,
+        }
     """Snapshot of current system metrics for the system_status tool."""
     cpu  = psutil.cpu_percent(interval=0.2)
     ram  = psutil.virtual_memory()

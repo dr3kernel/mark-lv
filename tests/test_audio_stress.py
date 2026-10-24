@@ -47,7 +47,8 @@ def test_phone_audio_queue_head_drop(test_client, dashboard_server):
     the oldest chunk is evicted so the freshest audio is always accepted without blocking.
     """
     token = "stress_test_token_99"
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws:
+    ticket = dashboard_server._create_ticket(token, scope="phone-audio")
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket}") as ws:
         # Send 35 numbered frames (each frame contains a distinct marker)
         for i in range(35):
             marker = f"CHUNK_{i:03d}_".encode("ascii")
@@ -81,8 +82,9 @@ def test_phone_audio_frame_size_limit_8kb(test_client, dashboard_server):
     """
     token = "stress_test_token_99"
     q = dashboard_server._phone_audio_queue
+    ticket = dashboard_server._create_ticket(token, scope="phone-audio")
 
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws:
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket}") as ws:
         # 1. Frame of exactly 8192 bytes (allowed)
         ws.send_bytes(b"\x02" * 8192)
 
@@ -102,8 +104,9 @@ def test_phone_audio_empty_frame_ignored(test_client, dashboard_server):
     """Empty audio frames (0 bytes) must be dropped without polluting the queue."""
     token = "stress_test_token_99"
     q = dashboard_server._phone_audio_queue
+    ticket = dashboard_server._create_ticket(token, scope="phone-audio")
 
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws:
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket}") as ws:
         # Send 0-byte frame
         ws.send_bytes(b"")
 
@@ -124,8 +127,9 @@ def test_phone_audio_ws_burst_500_frames_stress(test_client, dashboard_server):
 
     tracemalloc.start()
     t0 = time.perf_counter()
+    ticket = dashboard_server._create_ticket(token, scope="phone-audio")
 
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws:
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket}") as ws:
         for _ in range(num_frames):
             ws.send_bytes(chunk_bytes)
 
@@ -155,7 +159,8 @@ def test_phone_audio_ws_burst_500_frames_stress(test_client, dashboard_server):
 def test_phone_audio_ws_disconnect_mid_stream(test_client, dashboard_server):
     """Client disconnects abruptly mid-stream; server must exit loop cleanly without crash."""
     token = "stress_test_token_99"
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws:
+    ticket = dashboard_server._create_ticket(token, scope="phone-audio")
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket}") as ws:
         for i in range(10):
             ws.send_bytes(b"\x09" * 1024)
         # Abrupt exit from context manager triggers WebSocket disconnect
@@ -168,14 +173,16 @@ def test_phone_audio_ws_reconnect(test_client, dashboard_server):
     """Client disconnects and reconnects with new session; audio streaming resumes normally."""
     token = "stress_test_token_99"
 
-    # First session
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws1:
+    # First session with fresh single-use ticket
+    ticket1 = dashboard_server._create_ticket(token, scope="phone-audio")
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket1}") as ws1:
         ws1.send_bytes(b"\x11" * 1024)
 
     assert dashboard_server._phone_audio_queue.qsize() == 1
 
-    # Second session
-    with test_client.websocket_connect(f"/ws/phone-audio?token={token}") as ws2:
+    # Second session with fresh single-use ticket
+    ticket2 = dashboard_server._create_ticket(token, scope="phone-audio")
+    with test_client.websocket_connect(f"/ws/phone-audio?ticket={ticket2}") as ws2:
         ws2.send_bytes(b"\x22" * 1024)
 
     assert dashboard_server._phone_audio_queue.qsize() == 2

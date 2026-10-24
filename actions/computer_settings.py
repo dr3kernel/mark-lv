@@ -7,19 +7,64 @@ import subprocess
 import platform
 from pathlib import Path
 
-try:
-    import pyautogui
-    pyautogui.FAILSAFE = True
-    pyautogui.PAUSE    = 0.05
-    _PYAUTOGUI = True
-except ImportError:
-    _PYAUTOGUI = False
+pyautogui = None
+_PYAUTOGUI: bool | None = None
 
-try:
-    import pyperclip
-    _PYPERCLIP = True
-except ImportError:
-    _PYPERCLIP = False
+import threading
+_pyautogui_lock = threading.Lock()
+
+def _ensure_pyautogui() -> bool:
+    global pyautogui, _PYAUTOGUI
+    if pyautogui is not None:
+        _PYAUTOGUI = True
+        return True
+    if _PYAUTOGUI is False:
+        return False
+    with _pyautogui_lock:
+        if pyautogui is not None:
+            _PYAUTOGUI = True
+            return True
+        if _PYAUTOGUI is False:
+            return False
+        try:
+            import pyautogui as _pag
+            _pag.FAILSAFE = True
+            _pag.PAUSE    = 0.05
+            pyautogui = _pag
+            _PYAUTOGUI = True
+        except (ImportError, Exception):
+            pyautogui = None
+            _PYAUTOGUI = False
+        return _PYAUTOGUI
+
+pyperclip = None
+_PYPERCLIP: bool | None = None
+
+def _ensure_pyperclip() -> bool:
+    global pyperclip, _PYPERCLIP
+    if _PYPERCLIP is not None:
+        return _PYPERCLIP
+    try:
+        import pyperclip as _pc
+        pyperclip = _pc
+        _PYPERCLIP = True
+    except ImportError:
+        pyperclip = None
+        _PYPERCLIP = False
+    return _PYPERCLIP
+
+def __getattr__(name: str):
+    if name == "_PYAUTOGUI":
+        return _ensure_pyautogui()
+    if name == "_PYPERCLIP":
+        return _ensure_pyperclip()
+    if name == "pyautogui":
+        _ensure_pyautogui()
+        return globals()["pyautogui"]
+    if name == "pyperclip":
+        _ensure_pyperclip()
+        return globals()["pyperclip"]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 from core import confirm
 from core.undo import push_undo
@@ -60,6 +105,10 @@ def _get_macos_wifi_interface() -> str:
 
 def volume_up():
     if _OS == "Windows":
+        if pyautogui is None:
+            _ensure_pyautogui()
+        if pyautogui is None:
+            raise RuntimeError("pyautogui não está disponível para controle de volume.")
         for _ in range(5): pyautogui.press("volumeup")
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
@@ -71,6 +120,10 @@ def volume_up():
 
 def volume_down():
     if _OS == "Windows":
+        if pyautogui is None:
+            _ensure_pyautogui()
+        if pyautogui is None:
+            raise RuntimeError("pyautogui não está disponível para controle de volume.")
         for _ in range(5): pyautogui.press("volumedown")
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
@@ -82,6 +135,10 @@ def volume_down():
 
 def volume_mute():
     if _OS == "Windows":
+        if pyautogui is None:
+            _ensure_pyautogui()
+        if pyautogui is None:
+            raise RuntimeError("pyautogui não está disponível para controle de volume.")
         pyautogui.press("volumemute")
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e", "set volume with output muted"],
@@ -443,7 +500,7 @@ def press_key(key: str): pyautogui.press(key)
 def type_text(text: str, press_enter_after: bool = False):
     if not text:
         return
-    if _PYPERCLIP:
+    if _ensure_pyperclip():
         pyperclip.copy(str(text))
         time.sleep(0.15)
         paste()
@@ -795,8 +852,9 @@ def computer_settings(
     player=None,
     session_memory=None,
 ) -> str:
-    if not _PYAUTOGUI:
-        return "pyautogui is not installed. Run: pip install pyautogui"
+    has_gui = _ensure_pyautogui()
+    if _OS != "Windows" and not has_gui:
+        return "Controle de configurações do computador indisponível no celular."
 
     params      = parameters or {}
     raw_action  = params.get("action", "").strip()
@@ -843,7 +901,10 @@ def computer_settings(
             volume_set(target)
             if before is not None:
                 push_undo(f"volume {before}% → {target}%",
-                          lambda b=before: (volume_set(b), f"Back to {b}%.")[1])
+                          lambda b=before: (volume_set(b), f"Back to {b}%.")[1],
+                          resource_type="config",
+                          resource_id="volume",
+                          restore_info={"action": "set_volume", "old_value": before, "new_value": target})
             return f"Volume set to {target}%."
         except Exception as e:
             return f"Could not set volume: {e}"
@@ -904,14 +965,23 @@ def computer_settings(
         if old is not None:
             if kind == "volume":
                 push_undo(f"volume ({action})",
-                          lambda b=old: (volume_set(b), f"Volume back to {b}%.")[1])
+                          lambda b=old: (volume_set(b), f"Volume back to {b}%.")[1],
+                          resource_type="config",
+                          resource_id="volume",
+                          restore_info={"action": action, "old_value": old})
             elif kind == "brightness":
                 push_undo(f"brightness ({action})",
-                          lambda b=old: (brightness_set(b), f"Brightness back to {b}%.")[1])
+                          lambda b=old: (brightness_set(b), f"Brightness back to {b}%.")[1],
+                          resource_type="config",
+                          resource_id="brightness",
+                          restore_info={"action": action, "old_value": old})
     elif action == "dark_mode":
         # A pure toggle: calling it again is the undo.
         push_undo("dark mode toggled",
-                  lambda: (dark_mode(), "Theme switched back.")[1])
+                  lambda: (dark_mode(), "Theme switched back.")[1],
+                  resource_type="config",
+                  resource_id="dark_mode",
+                  restore_info={"action": "dark_mode"})
 
     return f"Done: {action}."
 
