@@ -47,6 +47,35 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import websockets.exceptions as _ws_exceptions
+    _WS_DROP_EXC = (_ws_exceptions.ConnectionClosed,)
+except ImportError:
+    _WS_DROP_EXC = ()
+
+try:
+    import google.genai.errors as _genai_errors
+    _GENAI_DROP_EXC = (_genai_errors.APIError,)
+except ImportError:
+    _GENAI_DROP_EXC = ()
+
+_KNOWN_LIVE_DROP_EXCEPTIONS = _WS_DROP_EXC + _GENAI_DROP_EXC + (ConnectionAbortedError, ConnectionResetError)
+
+
+def _parse_time_left(val: object) -> float:
+    """Parse time_left from LiveServerGoAway (can be float, int, str like '10s', or timedelta)."""
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return max(0.0, float(val))
+    s = str(val).strip().lower()
+    if s.endswith("s"):
+        s = s[:-1].strip()
+    try:
+        return max(0.0, float(s))
+    except (ValueError, TypeError):
+        return 0.0
+
 import numpy as np
 from ui import JarvisUI
 from memory.memory_manager import (
@@ -831,6 +860,8 @@ class JarvisLive:
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
+        self._goaway_received: bool = False
+        self._goaway_task: asyncio.Task | None = None
 
         self._enhanced_live = True  # proactive audio; auto-disabled if the server rejects it
         self._tuned_live    = True  # turn-taking / media / thinking knobs; same fallback
@@ -2390,6 +2421,34 @@ class JarvisLive:
                                 logger.info("[JARVIS] Session resumption armed (resumable=True)")
                             self._resume_handle = _sru.new_handle
 
+                    # ── GoAway handling ──────────────────────────────────────────────
+                    _ga = getattr(response, "go_away", None)
+                    if _ga is not None and not getattr(self, "_goaway_received", False):
+                        self._goaway_received = True
+                        tl_raw = getattr(_ga, "time_left", None)
+                        tl_sec = _parse_time_left(tl_raw)
+                        logger.info(f"[GOAWAY] time_left={tl_sec:.1f}s")
+                        print(f"[JARVIS] ⚠️ [GOAWAY] time_left={tl_sec:.1f}s")
+
+                        async def _graceful_goaway_reconnect(time_left_sec: float):
+                            safe_margin = 2.0
+                            max_wait = max(0.0, time_left_sec - safe_margin)
+                            t_start = time.monotonic()
+                            while (time.monotonic() - t_start) < max_wait:
+                                is_busy = (
+                                    getattr(self, "_speaking_active", False)
+                                    or getattr(self, "_user_speech_active", False)
+                                    or getattr(self, "_tool_in_flight", False)
+                                )
+                                if not is_busy:
+                                    break
+                                await asyncio.sleep(0.1)
+
+                            print("[JARVIS] 🔄 GoAway: executando encerramento limpo antes do timeout do servidor.")
+                            self.request_reconnect(keep_context=True, reason="server GoAway")
+
+                        self._goaway_task = asyncio.create_task(_graceful_goaway_reconnect(tl_sec))
+
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
@@ -3188,6 +3247,10 @@ class JarvisLive:
             + (f" error='{sanitized_error}'" if sanitized_error else "")
         )
 
+    @staticmethod
+    def _parse_time_left(val: object) -> float:
+        return _parse_time_left(val)
+
     def _calculate_backoff(self, dur: float, category: str, max_ceiling: int | None = None) -> int:
         """Calculate connection backoff after a session closes.
 
@@ -3204,9 +3267,13 @@ class JarvisLive:
             return init_backoff
         ceiling = max_ceiling if max_ceiling is not None else getattr(self, "_max_conn_backoff", 60)
         if category in ("network", "other"):
-            prev = getattr(self, "_conn_backoff", init_backoff)
-            prev = prev if prev and prev > 0 else init_backoff
-            return min(max(init_backoff, prev) * 2, ceiling)
+            if hasattr(self, "_conn_backoff"):
+                prev = self._conn_backoff
+                if prev is not None and prev <= 0:
+                    return min(init_backoff, ceiling)
+                prev = prev if prev and prev > 0 else init_backoff
+                return min(max(init_backoff, prev) * 2, ceiling)
+            return min(init_backoff * 2, ceiling)
         prev = getattr(self, "_conn_backoff", init_backoff)
         return max(1, prev if prev and prev > 0 else init_backoff)
 
@@ -3381,6 +3448,9 @@ class JarvisLive:
                 if shutdown_ev is not None and shutdown_ev.is_set():
                     break
 
+            _caught_rec_sig = None
+            _caught_known_drop = None
+            _caught_other_exc = None
             try:
                 session_start_time = None
                 print("[JARVIS] Connecting...")
@@ -3430,6 +3500,7 @@ class JarvisLive:
                     self._vision_busy          = False
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
+                    self._goaway_received      = False
 
                     print("[JARVIS] Connected.")
                     session_start_time = time.monotonic()
@@ -3475,52 +3546,55 @@ class JarvisLive:
                         self._briefing_sent = True
                         tg.create_task(self._send_startup_briefing())
 
-            except KeyboardInterrupt:
+            except* (KeyboardInterrupt, SystemExit):
                 raise
-            except SystemExit:
-                raise
-            except BaseException as e:
-                # Catches both Exception and BaseExceptionGroup (Python 3.11+
-                # TaskGroup raises BaseExceptionGroup when tasks are cancelled
-                # externally, which `except Exception` would miss, letting the
-                # exception escape the while-loop and causing asyncio.run() to
-                # start shutdown — resulting in "executor after shutdown" errors).
-                # Voluntary reconnect (voice change) — not an error. Rebuild the
-                # session immediately with no backoff and no scary logs.
-                dur = round(time.monotonic() - session_start_time, 2) if session_start_time is not None else 0.0
-                api_ver = "v1alpha" if self._enhanced_live else "v1beta"
+            except* _ReconnectSignal as eg:
+                _caught_rec_sig = eg.exceptions[0] if eg.exceptions else _ReconnectSignal()
+            except* _KNOWN_LIVE_DROP_EXCEPTIONS as eg:
+                _caught_known_drop = eg.exceptions[0] if eg.exceptions else eg
+            except* Exception as eg:
+                _caught_other_exc = eg.exceptions[0] if eg.exceptions else eg
+            finally:
+                self.session = None
+                self.out_queue = None
+                if len(self._session_log) >= 3:
+                    asyncio.create_task(self._save_session_summary())
 
-                if _is_reconnect_signal(e):
-                    print("[JARVIS] Voluntary reconnect requested.")
-                    if not _keep_context_of(e):
-                        # A deliberate clean slate (voice change) — drop the
-                        # handle so the next connect really does start empty.
-                        self._resume_handle = None
-                    self._conn_backoff = 0
-                    self._log_session_closed(
-                        live_model=live_model,
-                        api_version=api_ver,
-                        resumed=_resumed_with,
-                        duration_sec=dur,
-                        category="voluntary_reconnect",
-                        close_code=None,
-                        backoff=0,
-                        error_msg="",
-                    )
-                    continue
+            dur = round(time.monotonic() - session_start_time, 2) if session_start_time is not None else 0.0
+            api_ver = "v1alpha" if self._enhanced_live else "v1beta"
 
-                # A resumption handle the server will not accept — expired, or
-                # belonging to a session it has since dropped. Without this, the
-                # same dead handle would be replayed on every retry and the
-                # assistant would never come back at all: the feature meant to
-                # survive a reconnect would be the thing preventing one. Drop it
-                # once and let the next attempt start clean.
-                err_str = str(e)
+            if _caught_rec_sig is not None:
+                print("[JARVIS] Voluntary reconnect requested.")
+                if not getattr(_caught_rec_sig, "keep_context", True):
+                    self._resume_handle = None
+                self._conn_backoff = 0
+                self._log_session_closed(
+                    live_model=live_model,
+                    api_version=api_ver,
+                    resumed=_resumed_with,
+                    duration_sec=dur,
+                    category="voluntary_reconnect",
+                    close_code=None,
+                    backoff=0,
+                    error_msg="",
+                )
+                self.set_speaking(False)
+                self.ui.set_state("SLEEPING")
+                if self._dashboard:
+                    await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
+                continue
+
+            if _caught_known_drop is not None or _caught_other_exc is not None:
+                _primary_e = _caught_known_drop if _caught_known_drop is not None else _caught_other_exc
+                err_str = str(_primary_e)
                 sanitized_err = mask_sensitive(err_str)
-                logger.error(f"[JARVIS] Error ({type(e).__name__}): {sanitized_err}", exc_info=True)
+                close_code = extract_close_code(_primary_e, err_str)
+                category = classify_live_error(err_str, e=_primary_e, close_code=close_code)
 
-                close_code = extract_close_code(e, err_str)
-                category = classify_live_error(err_str, e=e, close_code=close_code)
+                if _caught_known_drop is not None:
+                    logger.info(f"[JARVIS] Live connection closed ({type(_primary_e).__name__}): {sanitized_err} | code={close_code}")
+                else:
+                    logger.error(f"[JARVIS] Error ({type(_primary_e).__name__}): {sanitized_err}", exc_info=_primary_e)
 
                 # Invalid API key — evaluated first!
                 if category == "bad_key":
@@ -3652,12 +3726,6 @@ class JarvisLive:
                     backoff=self._conn_backoff,
                     error_msg=err_str,
                 )
-            finally:
-                self.session = None
-                self.out_queue = None
-                # Only save if there was a real conversation (≥3 turns)
-                if len(self._session_log) >= 3:
-                    asyncio.create_task(self._save_session_summary())
 
             self.set_speaking(False)
             self.ui.set_state("SLEEPING")

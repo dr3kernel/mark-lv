@@ -182,7 +182,7 @@ async def test_goaway_reconnect_when_resume_handle_is_none():
         pass
 
     assert live._goaway_received is True
-    assert live._resume_handle is None
+    assert live._resume_handle == None
 
     await asyncio.sleep(0.01)
     assert len(reconnect_called) >= 1
@@ -248,3 +248,52 @@ async def test_taskgroup_except_star_behavior(caplog):
 
     assert len(caught_win) == 1
     assert caught_win[0] is win_err
+
+
+# ── 5. Teste de prevenção de reconexão duplicada (GoAway storm) ───────────────
+
+@pytest.mark.asyncio
+async def test_goaway_does_not_trigger_duplicate_reconnect():
+    """Verify that multiple consecutive GoAway messages in the same session
+    only schedule a single reconnection attempt, avoiding duplicate reconnect storms."""
+    live = JarvisLive.__new__(JarvisLive)
+    live._resume_handle = "resume-test-123"
+    live._goaway_received = False
+    live._goaway_task = None
+    live._speaking_active = False
+    live._user_speech_active = False
+    live._tool_in_flight = False
+
+    reconnect_called = []
+    live.request_reconnect = lambda keep_context=True, reason="": reconnect_called.append((keep_context, reason))
+
+    msg1 = FakeLiveServerMessage(go_away=FakeLiveServerGoAway("1s"))
+    msg2 = FakeLiveServerMessage(go_away=FakeLiveServerGoAway("1s"))
+    msg3 = FakeLiveServerMessage(go_away=FakeLiveServerGoAway("1s"))
+
+    async def fake_receive_stream():
+        yield msg1
+        yield msg2
+        yield msg3
+        raise asyncio.CancelledError()
+
+    live.session = MagicMock()
+    live.session.receive = fake_receive_stream
+    live._interrupted = False
+    live._turn_done_event = None
+    live.audio_in_queue = MagicMock()
+
+    try:
+        await live._receive_audio()
+    except asyncio.CancelledError:
+        pass
+
+    assert live._goaway_received is True
+
+    # Allow async task to execute
+    await asyncio.sleep(0.02)
+
+    # Must be called exactly ONCE, even with 3 GoAway messages
+    assert len(reconnect_called) == 1
+    assert reconnect_called[0][0] is True
+    assert "GoAway" in reconnect_called[0][1]
