@@ -84,4 +84,5 @@ backups/
 config/routines.json
 config/routines.hash
 config/routines.json.tmp
+config/routines_config.json
 memory/routines_ledger.json
