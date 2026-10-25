@@ -587,3 +587,27 @@ flowchart TD
   - *Mitigação:* Nenhuma chamada I/O síncrona ou de rede é feita na thread do loop; o fsync do ledger é delegado ou protegido por timeout.
 - **Plano de Reversão Imediato:**
   - Em caso de qualquer comportamento imprevisto em produção, a flag `routines.enabled` em `config/routines_config.json` ou `config/api_keys.json` é alternada para `False`, neutralizando completamente o subsistema de rotinas sem necessidade de rebuild ou reinstalação do software.
+
+---
+
+## 16. Adaptador RoutineHostManager (Etapa 4.4 — Parte A: Implementação Isolada)
+
+### 16.1 Decisões Normativas da Parte A (C1 a C8)
+- **C1 (Flag e Falha Segura):** A ativação do motor depende exclusivamente do arquivo dedicado `config/routines_config.json` com campo booleano `{"enabled": true}`. Arquivo ausente, ilegível, malformado ou com tipo não booleano é interpretado estritamente como desabilitado (`False`). Nenhuma variável de ambiente ou leitura de `config/api_keys.json` é admitida.
+- **C2 (Zero Efeito quando Desabilitado):** Com `enabled=false`, nenhuma task assíncrona é instanciada, nenhum arquivo de rotinas ou ledger é lido ou gravado no disco, nenhum despachante é chamado. Métodos de ciclo de vida (`start()`, `shutdown()`) operam como no-ops seguros e idempotentes.
+- **C3 (Hospedagem e Notificações de Sessão):** O host é construído fora do `TaskGroup` efêmero da sessão Gemini Live. Ele expõe métodos de notificação `notify_session_connected()` e `notify_session_lost()` e monitora os predicados do processo (`is_speech_in_progress`, `is_tool_in_flight`, `is_session_connected`, `is_online`).
+- **C4 (Despacho com Defesa em Profundidade):** O despachante do host valida a ferramenta contra a allowlist estrita `ALLOWLIST_V1` antes de invocar o executor injetado. Exceções operacionais do executor são encapsuladas e convertidas em respostas de falha (`{"status": "failed", "error": ...}`) sem propagar crash para o host. O cancelamento assíncrono é preservado e dados sensíveis são mascarados nos logs.
+- **C5 (Confirmação Assíncrona Vigiada):** O host expõe `confirm_gate` assíncrono para o motor reutilizando a função de confirmação injetada (correspondente a `core/confirm.py`). Em modo headless (sem callback de confirmação) ou em caso de timeout/recusa, o gate nega preventivamente a execução.
+- **C6 (Parada de Emergência e Retomada Estrita):** `emergency_stop()` cancela rotinas em andamento chamando `engine.stop_all(reason=...)` e pausa o agendador via `scheduler.pause()`. A retomada só é permitida através de `resume_after_emergency(user_approval=...)`, exigindo validação prévia por callable ou confirmação interativa com recusa estrita de booleanos soltos.
+- **C7 (Isolamento de Saída Conversacional):** A execução de rotinas é registrada exclusivamente no ledger e na auditoria. Nenhuma síntese de voz, áudio ou injeção de texto é enviada para a conversa do modelo nesta etapa (recurso reservado para futura especificação de "announce").
+- **C8 (API Pública do Host):** Interface limpa contendo: `start()`, `shutdown(timeout)`, `notify_session_connected()`, `notify_session_lost()`, `emergency_stop()`, `resume_after_emergency()`, propriedade somente leitura `status` e fábrica estática `create_from_config(config_path, ...)`.
+
+### 16.2 Auditoria de Segurança dos Métodos de Modificação de Estado do Engine
+Todos os métodos públicos do `RoutineEngine` foram auditados quanto à exigência de autorização:
+- `clear_quarantine` / `lift_quarantine_with_approval`: Exigem callable dinâmico ou flag explícita `allow_bool_for_testing=True`, recusando booleanos soltos em produção com `RoutineSecurityError`.
+- `aclear_quarantine`: Versão assíncrona exigindo callable, `confirm_gate` ou flag de teste.
+- `enable_routine`: Exige callable dinâmico ou flag explícita, recusando booleanos soltos em produção com `RoutineSecurityError`.
+- `aenable_routine`: Versão assíncrona exigindo callable, `confirm_gate` ou flag de teste.
+- `register_routine`: Se criada por voz (`created_via_voice=True`), nasce forçosamente desabilitada; não levanta quarentena nem kill switch.
+- `save_routines`: Apenas persiste definições e hash SHA256; não altera estado de travamento.
+- `resume_from_kill_switch`: Operação de liberação do kill switch que agora é encapsulada e protegida no host por `resume_after_emergency(user_approval=...)`.
