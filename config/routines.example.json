@@ -1,0 +1,86 @@
+{
+  "version": "1.0",
+  "routines": [
+    {
+      "id": "morning_briefing",
+      "name": "Briefing Matinal",
+      "description": "Informa a hora, consulta a previsão do tempo e resume métricas do sistema.",
+      "enabled": false,
+      "allow_sensitive": false,
+      "trigger": {
+        "type": "schedule",
+        "time": "08:00",
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "timezone": "America/Fortaleza"
+      },
+      "conditions": {
+        "require_online": true,
+        "min_battery_percent": 20
+      },
+      "cooldown_seconds": 3600,
+      "on_error": "continue",
+      "steps": [
+        {
+          "step_id": "step_time",
+          "tool": "get_current_time",
+          "parameters": {},
+          "timeout_s": 8.0,
+          "speak_output": true
+        },
+        {
+          "step_id": "step_weather",
+          "tool": "weather_report",
+          "parameters": {
+            "city": "Sao Paulo"
+          },
+          "timeout_s": 25.0,
+          "speak_output": true
+        },
+        {
+          "step_id": "step_metrics",
+          "tool": "system_status",
+          "parameters": {},
+          "timeout_s": 8.0,
+          "speak_output": false
+        }
+      ]
+    },
+    {
+      "id": "work_setup",
+      "name": "Modo de Trabalho",
+      "description": "Inicia aplicações de desenvolvimento e posiciona janelas na área de trabalho.",
+      "enabled": false,
+      "allow_sensitive": false,
+      "trigger": {
+        "type": "manual"
+      },
+      "conditions": {
+        "require_online": false
+      },
+      "cooldown_seconds": 60,
+      "on_error": "abort",
+      "steps": [
+        {
+          "step_id": "step_open_editor",
+          "tool": "open_app",
+          "parameters": {
+            "app_name": "Visual Studio Code"
+          },
+          "timeout_s": 15.0,
+          "speak_output": false
+        },
+        {
+          "step_id": "step_tile_windows",
+          "tool": "window_manager",
+          "parameters": {
+            "action": "tile",
+            "layout": "side_by_side",
+            "count": 2
+          },
+          "timeout_s": 15.0,
+          "speak_output": false
+        }
+      ]
+    }
+  ]
+}

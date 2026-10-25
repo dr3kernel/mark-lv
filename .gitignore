@@ -79,3 +79,9 @@ screenshots/
 quarantine/
 backup/
 backups/
+
+# ── Dynamic Routines ──────────────────────────────────────────────────────────
+config/routines.json
+config/routines.hash
+config/routines.json.tmp
+memory/routines_ledger.json

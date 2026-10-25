@@ -1,0 +1,525 @@
+"""
+tests/test_routine_engine.py — Suíte de testes unitários para o RoutineEngine (Etapa 4.1)
+
+Testes determinísticos sem rede, áudio ou tempo real.
+Utiliza injeção de despachante falso, relógio mockado e confirmação controlada.
+"""
+
+import asyncio
+import json
+import os
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from core.routine_engine import (
+    RoutineDefinition,
+    RoutineEngine,
+    RoutineQuarantineError,
+    RoutineStep,
+    RoutineValidationError,
+    mask_sensitive_data,
+)
+
+
+@pytest.fixture
+def temp_engine_paths(tmp_path):
+    config_p = tmp_path / "config" / "routines.json"
+    ledger_p = tmp_path / "memory" / "routines_ledger.json"
+    return config_p, ledger_p
+
+
+@pytest.fixture
+def fake_clock():
+    current_time = datetime(2026, 10, 24, 8, 0, 0)
+
+    def _get_time():
+        return current_time
+
+    def _set_time(dt):
+        nonlocal current_time
+        current_time = dt
+
+    def _advance_seconds(s):
+        nonlocal current_time
+        current_time += timedelta(seconds=s)
+
+    return _get_time, _set_time, _advance_seconds
+
+
+def test_mask_sensitive_data():
+    """Valida o mascaramento recursivo de chaves, tokens, emails e caminhos de usuário."""
+    raw = {
+        "api_key": "AIzaSyDummyTestKeyForMaskingVerification12345",
+        "gh_token": "ghp_123456789012345678901234567890123456",
+        "auth": "Bearer secret_bearer_token_abc_123",
+        "email": "user@example.com",
+        "path": r"C:\Users\andre\Desktop\project",
+        "safe_int": 42,
+    }
+    masked = mask_sensitive_data(raw)
+    assert masked["api_key"] == "AIza[REDACTED]"
+    assert masked["gh_token"] == "ghp_[REDACTED]"
+    assert masked["auth"] == "Bearer [REDACTED]"
+    assert masked["email"] == "[EMAIL_REDACTED]"
+    assert masked["path"] == "[USER_PATH_REDACTED]"
+    assert masked["safe_int"] == 42
+
+
+def test_schema_valid_and_invalid():
+    """Valida esquemas JSON corretos e rejeição de estruturas inválidas."""
+    # Válido
+    valid_data = {
+        "id": "valid_routine_1",
+        "name": "Rotina Teste",
+        "description": "Desc",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}}
+        ],
+    }
+    r = RoutineDefinition.from_dict(valid_data)
+    assert r.id == "valid_routine_1"
+    assert len(r.steps) == 1
+
+    # ID inválido
+    with pytest.raises(RoutineValidationError, match="ID de rotina inválido"):
+        RoutineDefinition.from_dict({**valid_data, "id": "invalid id with spaces!"})
+
+    # Sem passos
+    with pytest.raises(RoutineValidationError, match="deve conter pelo menos um passo"):
+        RoutineDefinition.from_dict({**valid_data, "steps": []})
+
+    # Gatilho desconhecido
+    with pytest.raises(RoutineValidationError, match="Tipo de gatilho desconhecido"):
+        RoutineDefinition.from_dict({**valid_data, "trigger": {"type": "cosmic_ray"}})
+
+
+def test_allowlist_and_unknown_tools():
+    """Ferramentas fora da allowlist e desconhecidas são sumariamente rejeitadas (D7)."""
+    base_data = {
+        "id": "allowlist_test",
+        "name": "Allowlist Test",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "unknown_tool_xyz", "parameters": {}}
+        ],
+    }
+    with pytest.raises(RoutineValidationError, match="recusada pela allowlist"):
+        RoutineDefinition.from_dict(base_data)
+
+    # Ferramenta externa perigosa fora da allowlist v1
+    base_data["steps"][0]["tool"] = "dev_agent"
+    with pytest.raises(RoutineValidationError, match="recusada pela allowlist"):
+        RoutineDefinition.from_dict(base_data)
+
+
+def test_sensitive_tools_policy():
+    """screen_process e close_camera exigem allow_sensitive e são proibidas em gatilhos automáticos (D7)."""
+    # 1. Sem allow_sensitive: recusado
+    data = {
+        "id": "sensitive_test",
+        "name": "Sensitive Test",
+        "allow_sensitive": False,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "screen_process", "parameters": {"text": "ver"}}
+        ],
+    }
+    with pytest.raises(RoutineValidationError, match="requer 'allow_sensitive=true'"):
+        RoutineDefinition.from_dict(data)
+
+    # 2. Com allow_sensitive em gatilho manual: aceito
+    data["allow_sensitive"] = True
+    r = RoutineDefinition.from_dict(data)
+    assert r.allow_sensitive is True
+
+    # 3. Com allow_sensitive em gatilho automático (boot ou schedule): terminantemente proibido
+    data["trigger"] = {"type": "schedule", "time": "08:00"}
+    with pytest.raises(RoutineValidationError, match="terminantemente proibida em gatilhos automáticos"):
+        RoutineDefinition.from_dict(data)
+
+    data["trigger"] = {"type": "boot"}
+    with pytest.raises(RoutineValidationError, match="terminantemente proibida em gatilhos automáticos"):
+        RoutineDefinition.from_dict(data)
+
+
+def test_on_error_continue_policy():
+    """on_error='continue' só é admitido se todas as ferramentas forem de leitura (D3)."""
+    # Permitido: todas de leitura
+    data = {
+        "id": "continue_ok",
+        "name": "Continue OK",
+        "on_error": "continue",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}},
+            {"step_id": "s2", "tool": "weather_report", "parameters": {"city": "São Luís"}},
+        ],
+    }
+    r = RoutineDefinition.from_dict(data)
+    assert r.on_error == "continue"
+
+    # Recusado: inclui ferramenta com efeito colateral (open_app ou window_manager)
+    data["steps"].append({"step_id": "s3", "tool": "open_app", "parameters": {"app_name": "notepad"}})
+    with pytest.raises(RoutineValidationError, match="não é Somente Leitura"):
+        RoutineDefinition.from_dict(data)
+
+
+def test_created_via_voice_is_disabled(temp_engine_paths):
+    """Rotinas criadas por API de voz nascem obrigatoriamente desabilitadas (D6)."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    data = {
+        "id": "voice_routine",
+        "name": "Criada por Voz",
+        "enabled": True,  # mesmo que tente vir como True
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    r = engine.register_routine(data, created_via_voice=True)
+    assert r.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_dry_run_does_not_dispatch(temp_engine_paths):
+    """Modo dry-run valida passos sem chamar o despachante real de ferramentas."""
+    config_p, ledger_p = temp_engine_paths
+    dispatched = []
+
+    def mock_dispatcher(tool, params):
+        dispatched.append(tool)
+        return "real_result"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=mock_dispatcher)
+    data = {
+        "id": "dry_run_test",
+        "name": "Dry Run Test",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}},
+        ],
+    }
+    engine.register_routine(data)
+
+    report = await engine.execute_routine("dry_run_test", dry_run=True)
+    assert report["status"] == "completed"
+    assert report["dry_run"] is True
+    assert len(dispatched) == 0  # Despachante real não foi acionado
+    assert "[DRY_RUN]" in report["steps"][0]["output"]
+
+
+@pytest.mark.asyncio
+async def test_step_timeout_and_abort(temp_engine_paths):
+    """Passo que excede o timeout aborta a rotina por padrão (D3)."""
+    config_p, ledger_p = temp_engine_paths
+
+    async def slow_dispatcher(tool, params):
+        await asyncio.sleep(0.5)
+        return "done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=slow_dispatcher)
+    data = {
+        "id": "timeout_routine",
+        "name": "Timeout Routine",
+        "enabled": True,
+        "on_error": "abort",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}, "timeout_s": 0.05},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}, "timeout_s": 1.0},
+        ],
+    }
+    engine.register_routine(data)
+
+    report = await engine.execute_routine("timeout_routine")
+    assert report["status"] == "failed"
+    assert len(report["steps"]) == 1  # Abortou antes de s2
+    assert "Timeout após 0.05s" in report["steps"][0]["error"]
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_mid_execution(temp_engine_paths):
+    """Kill switch global interrompe cooperativamente a rotina em andamento."""
+    config_p, ledger_p = temp_engine_paths
+
+    async def step_dispatcher(tool, params):
+        if tool == "get_current_time":
+            # Aciona o kill switch durante o passo 1
+            engine.stop_all(reason="test_stop")
+        return "ok"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=step_dispatcher)
+    data = {
+        "id": "kill_routine",
+        "name": "Kill Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}},
+        ],
+    }
+    engine.register_routine(data)
+
+    report = await engine.execute_routine("kill_routine")
+    assert report["status"] == "cancelled"
+    assert len(report["steps"]) == 1  # Passo 2 não chegou a ser executado
+
+
+@pytest.mark.asyncio
+async def test_confirmation_timeout_60s_and_cancelled(temp_engine_paths):
+    """Confirmação sem resposta em 60 s cancela com segurança (D1)."""
+    config_p, ledger_p = temp_engine_paths
+
+    def mock_gate_timeout(key, title, detail, on_confirm):
+        # Simula ausência de resposta humana (nunca chama on_confirm)
+        pass
+
+    engine = RoutineEngine(
+        config_p,
+        ledger_p,
+        tool_dispatcher=lambda t, p: "done",
+        confirm_gate=mock_gate_timeout,
+    )
+    data = {
+        "id": "confirm_timeout_test",
+        "name": "Confirm Timeout",
+        "enabled": True,
+        "allow_sensitive": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "screen_process", "parameters": {"text": "ver"}},
+        ],
+    }
+    engine.register_routine(data)
+
+    # Executa mockando um timeout curto de confirmação para o teste
+    res = await engine._execute_step(engine.get_routine("confirm_timeout_test"), engine.get_routine("confirm_timeout_test").steps[0], dry_run=False)
+    assert res["status"] == "cancelled"
+    assert "expirada em 60s" in res["output"]
+
+
+@pytest.mark.asyncio
+async def test_confirmation_approved(temp_engine_paths):
+    """Confirmação aprovada permite o avanço do passo."""
+    config_p, ledger_p = temp_engine_paths
+
+    def mock_gate_approved(key, title, detail, on_confirm):
+        on_confirm()
+
+    engine = RoutineEngine(
+        config_p,
+        ledger_p,
+        tool_dispatcher=lambda t, p: "tela_ok",
+        confirm_gate=mock_gate_approved,
+    )
+    data = {
+        "id": "confirm_ok_test",
+        "name": "Confirm OK",
+        "enabled": True,
+        "allow_sensitive": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "screen_process", "parameters": {"text": "ver"}},
+        ],
+    }
+    engine.register_routine(data)
+    step = engine.get_routine("confirm_ok_test").steps[0]
+    res = await engine._execute_step(engine.get_routine("confirm_ok_test"), step, dry_run=False)
+    assert res["status"] == "success"
+    assert res["output"] == "tela_ok"
+
+
+def test_quarantine_on_integrity_divergence(temp_engine_paths):
+    """Divergência de hash coloca todas as rotinas em quarentena (D4)."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    data = {
+        "id": "quarantine_test",
+        "name": "Quarantine Test",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+    assert engine._quarantine is False
+
+    # Adulteração externa do arquivo JSON sem atualizar o hash
+    with open(config_p, "a", encoding="utf-8") as f:
+        f.write("\n")
+
+    # Recarrega em nova instância do motor
+    engine2 = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+    engine2.load_routines()
+
+    assert engine2._quarantine is True
+    assert "Falha de integridade" in engine2._quarantine_reason
+    assert engine2.get_routine("quarantine_test").enabled is False
+
+    # Execução deve ser rejeitada
+    with pytest.raises(RoutineQuarantineError, match="bloqueada por quarentena"):
+        asyncio.run(engine2.execute_routine("quarantine_test"))
+
+
+def test_idempotent_ledger_prevents_duplicate_dispatch(temp_engine_paths, fake_clock):
+    """Ledger persistido impede novo disparo no mesmo slot de agendamento."""
+    config_p, ledger_p = temp_engine_paths
+    get_t, set_t, adv_t = fake_clock
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok", clock=get_t)
+    data = {
+        "id": "sched_routine",
+        "name": "Scheduled Routine",
+        "enabled": True,
+        "trigger": {"type": "schedule", "time": "08:00"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+
+    # 08:00:00 -> Elegível
+    set_t(datetime(2026, 10, 24, 8, 0, 0))
+    dispatched = engine.tick()
+    assert dispatched == ["sched_routine"]
+
+    # Chamada repetida no mesmo minuto (08:00:30) -> Bloqueada pelo ledger
+    adv_t(30)
+    dispatched_again = engine.tick()
+    assert dispatched_again == []
+
+    # Simula reinício da aplicação criando nova instância e carregando ledger
+    engine_reboot = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok", clock=get_t)
+    engine_reboot.load_routines()
+    dispatched_after_reboot = engine_reboot.tick()
+    assert dispatched_after_reboot == []  # Continua bloqueado para o mesmo slot
+
+
+def test_boot_trigger_delay_and_session_predicate(temp_engine_paths, fake_clock):
+    """Gatilho de boot aguarda atraso de 15s e sessão conectada (D5)."""
+    config_p, ledger_p = temp_engine_paths
+    get_t, set_t, adv_t = fake_clock
+    session_connected = True
+
+    engine = RoutineEngine(
+        config_p,
+        ledger_p,
+        tool_dispatcher=lambda t, p: "ok",
+        clock=get_t,
+        is_session_connected=lambda: session_connected,
+        boot_delay_seconds=15.0,
+    )
+    data = {
+        "id": "boot_routine",
+        "name": "Boot Routine",
+        "enabled": True,
+        "trigger": {"type": "boot"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+
+    set_t(datetime(2026, 10, 24, 10, 0, 0))
+    engine.notify_boot()
+
+    # Imediatamente após boot (0s) -> Não dispara
+    assert engine.tick() == []
+
+    # Após 10s -> Não dispara (abaixo de 15s)
+    adv_t(10)
+    assert engine.tick() == []
+
+    # Após 16s com sessão desconectada -> Não dispara
+    adv_t(6)
+    session_connected = False
+    assert engine.tick() == []
+
+    # Sessão reconectada -> Dispara
+    session_connected = True
+    assert engine.tick() == ["boot_routine"]
+
+    # Não repete o disparo de boot no tick seguinte
+    adv_t(1)
+    assert engine.tick() == []
+
+
+def test_tick_deferred_on_speech_or_tool_in_flight(temp_engine_paths, fake_clock):
+    """Tick adia disparo se houver fala em curso ou ferramenta em voo (D5)."""
+    config_p, ledger_p = temp_engine_paths
+    get_t, set_t, adv_t = fake_clock
+    speech_active = True
+    tool_active = False
+
+    engine = RoutineEngine(
+        config_p,
+        ledger_p,
+        tool_dispatcher=lambda t, p: "ok",
+        clock=get_t,
+        is_speech_in_progress=lambda: speech_active,
+        is_tool_in_flight=lambda: tool_active,
+    )
+    data = {
+        "id": "sched_deferred",
+        "name": "Sched Deferred",
+        "enabled": True,
+        "trigger": {"type": "schedule", "time": "08:00"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+
+    set_t(datetime(2026, 10, 24, 8, 0, 0))
+
+    # Fala ativa -> Adiado
+    assert engine.tick() == []
+
+    # Fala termina, mas ferramenta entra em voo -> Adiado
+    speech_active = False
+    tool_active = True
+    assert engine.tick() == []
+
+    # Ambos livres -> Disparado
+    tool_active = False
+    assert engine.tick() == ["sched_deferred"]
+
+
+def test_atomic_write_failure_preserves_original(temp_engine_paths, monkeypatch):
+    """Falha simulada na substituição atômica preserva o arquivo anterior intacto."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    # 1. Salva estado inicial válido
+    data1 = {
+        "id": "original_routine",
+        "name": "Original",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data1)
+    original_content = config_p.read_text(encoding="utf-8")
+
+    # 2. Simula falha durante os.replace
+    def failing_replace(src, dst):
+        raise OSError("Simulated disk error during replace")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+
+    # 3. Tenta salvar nova rotina
+    data2 = {
+        "id": "new_routine",
+        "name": "New",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "system_status", "parameters": {}}],
+    }
+    with pytest.raises(OSError, match="Simulated disk error"):
+        engine.register_routine(data2)
+
+    # 4. Verifica que o arquivo original no disco permaneceu inalterado
+    assert config_p.read_text(encoding="utf-8") == original_content
+
