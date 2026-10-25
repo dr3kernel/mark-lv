@@ -971,6 +971,7 @@ class JarvisLive:
         self._network_restored_event = None
         self._max_conn_backoff = 16
         self._initial_conn_backoff = 2
+        self._conn_backoff = 0
         self._is_online = True
         try:
             from core.connectivity_monitor import ConnectivityMonitor, ConnectivityState
@@ -3267,13 +3268,10 @@ class JarvisLive:
             return init_backoff
         ceiling = max_ceiling if max_ceiling is not None else getattr(self, "_max_conn_backoff", 60)
         if category in ("network", "other"):
-            if hasattr(self, "_conn_backoff"):
-                prev = self._conn_backoff
-                if prev is not None and prev <= 0:
-                    return min(init_backoff, ceiling)
-                prev = prev if prev and prev > 0 else init_backoff
-                return min(max(init_backoff, prev) * 2, ceiling)
-            return min(init_backoff * 2, ceiling)
+            prev = getattr(self, "_conn_backoff", 0)
+            if prev <= 0:
+                return min(init_backoff, ceiling)
+            return min(max(init_backoff, prev) * 2, ceiling)
         prev = getattr(self, "_conn_backoff", init_backoff)
         return max(1, prev if prev and prev > 0 else init_backoff)
 

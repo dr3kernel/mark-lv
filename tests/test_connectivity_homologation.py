@@ -390,15 +390,19 @@ def test_scenario_e2_backoff_progression_and_recovery(headless_jarvis):
     # Simula progressão de falhas sucessivas de rede
     b1 = jarvis._calculate_backoff(dur=0.1, category="network")
     jarvis._conn_backoff = b1
-    assert b1 == 4  # 2 * 2
+    assert b1 == 2  # init_backoff (primeira falha)
 
     b2 = jarvis._calculate_backoff(dur=0.1, category="network")
     jarvis._conn_backoff = b2
-    assert b2 == 8  # 4 * 2
+    assert b2 == 4  # 2 * 2
 
     b3 = jarvis._calculate_backoff(dur=0.1, category="network")
     jarvis._conn_backoff = b3
-    assert b3 == 16  # 8 * 2 (teto máximo)
+    assert b3 == 8  # 4 * 2
+
+    b4 = jarvis._calculate_backoff(dur=0.1, category="network")
+    jarvis._conn_backoff = b4
+    assert b4 == 16  # 8 * 2 (teto máximo)
 
     # Ao restabelecer a rede, o backoff reseta imediatamente para 1
     jarvis._is_online = True
