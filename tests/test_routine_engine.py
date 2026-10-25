@@ -15,9 +15,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.routine_engine import (
+    ALLOWLIST_V1,
     RoutineDefinition,
     RoutineEngine,
     RoutineQuarantineError,
+    RoutineSecurityError,
     RoutineStep,
     RoutineValidationError,
     mask_sensitive_data,
@@ -522,4 +524,247 @@ def test_atomic_write_failure_preserves_original(temp_engine_paths, monkeypatch)
 
     # 4. Verifica que o arquivo original no disco permaneceu inalterado
     assert config_p.read_text(encoding="utf-8") == original_content
+
+
+# ── Testes de Conformidade Residual (Etapa 4.1.1) ────────────────────────────
+
+def test_step_on_error_inheritance_and_default():
+    """Valida herança de on_error da rotina pelo passo e validação sintática."""
+    # 1. Padrão abort se nenhum for especificado
+    data_default = {
+        "id": "step_error_default",
+        "name": "Default Abort",
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    r = RoutineDefinition.from_dict(data_default)
+    assert r.on_error == "abort"
+    assert r.steps[0].on_error is None
+
+    # 2. Herança explícita quando a rotina é 'continue' e passo é None
+    data_inherited = {
+        "id": "step_error_inherit",
+        "name": "Inherit Continue",
+        "on_error": "continue",
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    r2 = RoutineDefinition.from_dict(data_inherited)
+    assert r2.on_error == "continue"
+    assert r2.steps[0].on_error is None
+
+    # 3. on_error inválido no passo levanta RoutineValidationError
+    data_invalid = {
+        "step_id": "s_bad",
+        "tool": "get_current_time",
+        "parameters": {},
+        "on_error": "ignore_silently",
+    }
+    with pytest.raises(RoutineValidationError, match="com política 'on_error' inválida"):
+        RoutineStep.from_dict(data_invalid)
+
+
+def test_step_on_error_continue_and_read_only_policy():
+    """Passo individual com 'continue' só é aceito para ferramentas estritamente de leitura (D3)."""
+    # 1. Sucesso: rotina 'abort', mas passo individual com 'continue' em ferramenta de leitura
+    data_ok = {
+        "id": "step_continue_ok",
+        "name": "Step Continue OK",
+        "on_error": "abort",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}, "on_error": "continue"},
+            {"step_id": "s2", "tool": "open_app", "parameters": {"app_name": "notepad"}, "on_error": "abort"},
+        ],
+    }
+    r = RoutineDefinition.from_dict(data_ok)
+    assert r.steps[0].on_error == "continue"
+    assert r.steps[1].on_error == "abort"
+
+    # 2. Recusa: passo individual com 'continue' em ferramenta não de leitura
+    data_bad = {
+        "id": "step_continue_bad",
+        "name": "Step Continue Bad",
+        "on_error": "abort",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "window_manager", "parameters": {"action": "tile"}, "on_error": "continue"},
+        ],
+    }
+    with pytest.raises(RoutineValidationError, match="não é Somente Leitura"):
+        RoutineDefinition.from_dict(data_bad)
+
+    # 3. Regra 11: screen_process está em READ_ONLY_TOOLS do código, mas fora do teto do prompt
+    data_screen_continue = {
+        "id": "screen_continue_test",
+        "name": "Screen Continue",
+        "allow_sensitive": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "screen_process", "parameters": {"text": "ver"}, "on_error": "continue"},
+        ],
+    }
+    with pytest.raises(RoutineValidationError, match="não é Somente Leitura"):
+        RoutineDefinition.from_dict(data_screen_continue)
+
+
+@pytest.mark.asyncio
+async def test_step_continue_then_abort_execution(temp_engine_paths):
+    """Execução: passo com continue com falha avança; próximo passo com abort com falha interrompe."""
+    config_p, ledger_p = temp_engine_paths
+    call_log = []
+
+    def mock_failing_dispatcher(tool, params):
+        call_log.append(tool)
+        raise RuntimeError(f"Simulated error in {tool}")
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=mock_failing_dispatcher)
+
+    data = {
+        "id": "continue_then_abort",
+        "name": "Continue Then Abort",
+        "enabled": True,
+        "on_error": "abort",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}, "on_error": "continue"},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}, "on_error": "abort"},
+            {"step_id": "s3", "tool": "recall_memory", "parameters": {"query": "test"}},
+        ],
+    }
+    engine.register_routine(data)
+
+    report = await engine.execute_routine("continue_then_abort")
+    assert report["status"] == "failed"
+    assert len(report["steps"]) == 2  # s1 falhou mas continuou; s2 falhou e abortou; s3 não executou
+    assert report["steps"][0]["status"] == "failed"
+    assert report["steps"][1]["status"] == "failed"
+    assert call_log == ["get_current_time", "system_status"]
+
+
+def test_quarantine_requires_explicit_user_approval(temp_engine_paths):
+    """Desativação de quarentena exige aprovação explícita (D4)."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+    engine._apply_quarantine("Teste de quarentena")
+    assert engine._quarantine is True
+
+    # 1. Sem aprovação: rejeitado com RoutineSecurityError
+    with pytest.raises(RoutineSecurityError, match="exige aprovação explícita"):
+        engine.clear_quarantine()
+
+    with pytest.raises(RoutineSecurityError, match="exige aprovação explícita"):
+        engine.clear_quarantine(user_approval=False)
+
+    # 2. Com callback que retorna False: rejeitado
+    with pytest.raises(RoutineSecurityError, match="exige aprovação explícita"):
+        engine.clear_quarantine(user_approval=lambda: False)
+
+    # 3. Com aprovação explícita (True ou callback verdadeiro): aceito
+    engine.clear_quarantine(user_approval=lambda: True)
+    assert engine._quarantine is False
+
+    # 4. Compatibilidade via lift_quarantine_with_approval
+    engine._apply_quarantine("Teste 2")
+    engine.lift_quarantine_with_approval(user_approval=True)
+    assert engine._quarantine is False
+
+
+def test_enable_routine_requires_explicit_user_approval(temp_engine_paths):
+    """Ativação de rotina exige aprovação explícita do usuário (D4 e D6)."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    data = {
+        "id": "disabled_routine",
+        "name": "Disabled",
+        "enabled": False,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+    assert engine.get_routine("disabled_routine").enabled is False
+
+    # Sem aprovação: rejeitado
+    with pytest.raises(RoutineSecurityError, match="requer aprovação explícita"):
+        engine.enable_routine("disabled_routine")
+
+    with pytest.raises(RoutineSecurityError, match="requer aprovação explícita"):
+        engine.enable_routine("disabled_routine", user_approval=False)
+
+    # Com aprovação explícita: ativado
+    ok = engine.enable_routine("disabled_routine", user_approval=True)
+    assert ok is True
+    assert engine.get_routine("disabled_routine").enabled is True
+
+
+def test_load_routines_quarantines_on_disallowed_tool(temp_engine_paths):
+    """Carga de arquivo com ferramenta fora da allowlist coloca o sistema em quarentena (D4 e D7)."""
+    config_p, ledger_p = temp_engine_paths
+    config_p.parent.mkdir(parents=True, exist_ok=True)
+
+    invalid_payload = {
+        "version": "1.0",
+        "routines": [
+            {
+                "id": "bad_tool_routine",
+                "name": "Bad Tool Routine",
+                "enabled": True,
+                "trigger": {"type": "manual"},
+                "steps": [{"step_id": "s1", "tool": "unauthorized_tool_xyz", "parameters": {}}],
+            }
+        ],
+    }
+    config_p.write_text(json.dumps(invalid_payload), encoding="utf-8")
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+    engine.load_routines()
+
+    assert engine._quarantine is True
+    assert "recusada pela allowlist" in engine._quarantine_reason
+
+
+def test_automatic_trigger_interval_and_sensitive_tools():
+    """Gatilho automático 'interval' recusa terminantemente ferramentas sensíveis (D7)."""
+    data = {
+        "id": "interval_sensitive",
+        "name": "Interval Sensitive",
+        "allow_sensitive": True,
+        "trigger": {"type": "interval", "seconds": 300},
+        "steps": [{"step_id": "s1", "tool": "screen_process", "parameters": {"text": "ver"}}],
+    }
+    with pytest.raises(RoutineValidationError, match="terminantemente proibida em gatilhos automáticos"):
+        RoutineDefinition.from_dict(data)
+
+
+def test_voice_notification_defaults_false():
+    """voice_notification possui padrão False na rotina e no passo."""
+    step = RoutineStep.from_dict({"step_id": "s1", "tool": "get_current_time", "parameters": {}})
+    assert step.voice_notification is False
+
+    routine = RoutineDefinition.from_dict({
+        "id": "voice_notif_test",
+        "name": "Voice Notif",
+        "trigger": {"type": "manual"},
+        "steps": [step.to_dict()],
+    })
+    assert routine.voice_notification is False
+
+
+def test_example_routines_json_validity():
+    """config/routines.example.json é válido, usa apenas ferramentas da allowlist e rotinas desabilitadas."""
+    example_path = Path("config") / "routines.example.json"
+    assert example_path.exists()
+
+    data = json.loads(example_path.read_text(encoding="utf-8"))
+    assert "routines" in data
+    assert len(data["routines"]) >= 2
+
+    for r_data in data["routines"]:
+        routine = RoutineDefinition.from_dict(r_data)
+        assert routine.enabled is False
+        assert routine.voice_notification is False
+        for s in routine.steps:
+            assert s.voice_notification is False
+            assert s.tool in ALLOWLIST_V1
 

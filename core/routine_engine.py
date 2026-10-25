@@ -57,12 +57,25 @@ READ_ONLY_TOOLS: Set[str] = {
     "screen_process",
 }
 
+# Teto estrito de somente leitura para admissão da política 'continue' (Regra 11)
+PROMPT_READ_ONLY_CEILING: Set[str] = {
+    "get_current_time",
+    "system_status",
+    "recall_memory",
+    "weather_report",
+    "web_search",
+    "flight_finder",
+}
+
+# Ferramentas presentes em ambas as definições (interseção estrita para continue)
+SAFE_CONTINUE_TOOLS: Set[str] = READ_ONLY_TOOLS & PROMPT_READ_ONLY_CEILING
+
 SENSITIVE_TOOLS: Set[str] = {
     "screen_process",
     "close_camera",
 }
 
-AUTOMATIC_TRIGGERS: Set[str] = {"boot", "schedule"}
+AUTOMATIC_TRIGGERS: Set[str] = {"boot", "schedule", "interval"}
 
 # Padrões para mascaramento estrito de segurança no log de auditoria
 SENSITIVE_PATTERNS = [
@@ -110,6 +123,8 @@ class RoutineStep:
     parameters: Dict[str, Any]
     timeout_s: float = 15.0
     speak_output: bool = False
+    on_error: Optional[str] = None
+    voice_notification: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> RoutineStep:
@@ -128,22 +143,39 @@ class RoutineStep:
         if timeout_s <= 0 or timeout_s > 300.0:
             raise RoutineValidationError(f"Passo '{step_id}' com timeout_s inválido ({timeout_s}).")
         speak_output = bool(data.get("speak_output", False))
+        voice_notification = bool(data.get("voice_notification", False))
+
+        raw_on_error = data.get("on_error")
+        on_error: Optional[str] = None
+        if raw_on_error is not None:
+            on_error = str(raw_on_error).lower().strip()
+            if on_error not in ("abort", "continue"):
+                raise RoutineValidationError(
+                    f"Passo '{step_id}' com política 'on_error' inválida: '{on_error}'. Use 'abort' ou 'continue'."
+                )
+
         return cls(
             step_id=step_id,
             tool=tool,
             parameters=copy.deepcopy(params),
             timeout_s=timeout_s,
             speak_output=speak_output,
+            on_error=on_error,
+            voice_notification=voice_notification,
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "step_id": self.step_id,
             "tool": self.tool,
             "parameters": copy.deepcopy(self.parameters),
             "timeout_s": self.timeout_s,
             "speak_output": self.speak_output,
+            "voice_notification": self.voice_notification,
         }
+        if self.on_error is not None:
+            d["on_error"] = self.on_error
+        return d
 
 
 @dataclasses.dataclass
@@ -158,6 +190,7 @@ class RoutineDefinition:
     allow_sensitive: bool = False
     cooldown_seconds: int = 60
     conditions: Dict[str, Any] = dataclasses.field(default_factory=dict)
+    voice_notification: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], created_via_voice: bool = False) -> RoutineDefinition:
@@ -174,6 +207,7 @@ class RoutineDefinition:
         # Decisão D6: Criada/editada por voz nasce obrigatoriamente desabilitada
         enabled = False if created_via_voice else bool(data.get("enabled", False))
         allow_sensitive = bool(data.get("allow_sensitive", False))
+        voice_notification = bool(data.get("voice_notification", False))
 
         on_error = str(data.get("on_error", "abort")).lower().strip()
         if on_error not in ("abort", "continue"):
@@ -187,7 +221,7 @@ class RoutineDefinition:
         if not isinstance(trigger, dict) or "type" not in trigger:
             raise RoutineValidationError(f"Rotina '{r_id}' requer 'trigger' com campo 'type'.")
         t_type = str(trigger.get("type", "")).lower().strip()
-        if t_type not in ("boot", "schedule", "voice_intent", "system_event", "manual"):
+        if t_type not in ("boot", "schedule", "interval", "voice_intent", "system_event", "manual"):
             raise RoutineValidationError(f"Tipo de gatilho desconhecido: '{t_type}'.")
 
         raw_steps = data.get("steps", [])
@@ -214,10 +248,11 @@ class RoutineDefinition:
                     f"Ferramenta '{tool}' recusada pela allowlist estrita da v1 (rotina '{r_id}')."
                 )
 
-            # Decisão D3: 'continue' somente permitido se todas as ferramentas forem de leitura
-            if on_error == "continue" and tool not in READ_ONLY_TOOLS:
+            # Decisão D3: 'continue' por passo ou herdado só é admitido se a ferramenta for de leitura estrita (Safe Continue)
+            effective_step_on_error = step.on_error if step.on_error is not None else on_error
+            if effective_step_on_error == "continue" and tool not in SAFE_CONTINUE_TOOLS:
                 raise RoutineValidationError(
-                    f"Rotina '{r_id}' possui on_error='continue', mas ferramenta '{tool}' não é Somente Leitura. "
+                    f"Passo '{step.step_id}' da rotina '{r_id}' possui on_error='continue', mas ferramenta '{tool}' não é Somente Leitura. "
                     "Passos com efeitos colaterais ou reversíveis exigem on_error='abort'."
                 )
 
@@ -238,6 +273,7 @@ class RoutineDefinition:
             allow_sensitive=allow_sensitive,
             cooldown_seconds=cooldown_s,
             conditions=copy.deepcopy(conditions),
+            voice_notification=voice_notification,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -251,6 +287,7 @@ class RoutineDefinition:
             "conditions": copy.deepcopy(self.conditions),
             "cooldown_seconds": self.cooldown_seconds,
             "on_error": self.on_error,
+            "voice_notification": self.voice_notification,
             "steps": [s.to_dict() for s in self.steps],
         }
 
@@ -326,11 +363,30 @@ class RoutineEngine:
             r.enabled = False
         self.log_audit("QUARANTINE_ENGAGED", {"reason": reason})
 
-    def lift_quarantine_with_approval(self) -> None:
-        """Exige reaprovação explícita do usuário para desativar a quarentena."""
+    def clear_quarantine(self, user_approval: bool | Callable[[], bool] | None = None) -> bool:
+        """Desativa a quarentena mediante aprovação explícita do usuário (Decisão D4)."""
+        approved = False
+        if callable(user_approval):
+            try:
+                approved = bool(user_approval())
+            except Exception as e:
+                self.log_audit("QUARANTINE_LIFT_CALLBACK_ERROR", {"error": str(e)})
+                approved = False
+        elif user_approval is True:
+            approved = True
+
+        if not approved:
+            self.log_audit("QUARANTINE_LIFT_DENIED", {"reason": "Aprovação explícita do usuário não fornecida."})
+            raise RoutineSecurityError("Desativação de quarentena exige aprovação explícita do usuário.")
+
         self._quarantine = False
         self._quarantine_reason = ""
         self.log_audit("QUARANTINE_LIFTED_BY_USER", {})
+        return True
+
+    def lift_quarantine_with_approval(self, user_approval: bool | Callable[[], bool] = True) -> None:
+        """Exige reaprovação explícita do usuário para desativar a quarentena."""
+        self.clear_quarantine(user_approval=user_approval)
 
     # ── Persistência Atômica e Armazenamento ─────────────────────────────────
 
@@ -459,11 +515,27 @@ class RoutineEngine:
         self.log_audit("ROUTINE_REGISTERED", {"id": routine.id, "enabled": routine.enabled, "via_voice": created_via_voice})
         return routine
 
-    def enable_routine(self, routine_id: str) -> bool:
+    def enable_routine(self, routine_id: str, user_approval: bool | Callable[[], bool] | None = None) -> bool:
+        """Habilita uma rotina mediante aprovação explícita do usuário (Decisões D4 e D6)."""
         if self._quarantine:
             raise RoutineQuarantineError(f"Sistema em quarentena: {self._quarantine_reason}")
         if routine_id not in self._routines:
             return False
+
+        approved = False
+        if callable(user_approval):
+            try:
+                approved = bool(user_approval())
+            except Exception as e:
+                self.log_audit("ENABLE_ROUTINE_APPROVAL_ERROR", {"id": routine_id, "error": str(e)})
+                approved = False
+        elif user_approval is True:
+            approved = True
+
+        if not approved:
+            self.log_audit("ENABLE_ROUTINE_DENIED", {"id": routine_id, "reason": "Aprovação explícita do usuário não fornecida."})
+            raise RoutineSecurityError(f"Ativação da rotina '{routine_id}' requer aprovação explícita do usuário.")
+
         self._routines[routine_id].enabled = True
         self.save_routines()
         self.log_audit("ROUTINE_ENABLED", {"id": routine_id})
@@ -528,7 +600,8 @@ class RoutineEngine:
                 step_results.append(step_res)
 
                 if step_res["status"] == "failed":
-                    if routine.on_error == "abort":
+                    effective_step_on_error = step.on_error if step.on_error is not None else routine.on_error
+                    if effective_step_on_error == "abort":
                         overall_status = "failed"
                         self.log_audit("ROUTINE_ABORTED", {"failed_step": step.step_id})
                         break
@@ -579,6 +652,7 @@ class RoutineEngine:
                         "tool": step.tool,
                         "status": "cancelled",
                         "output": "Ação cancelada: confirmação não concedida ou expirada em 60s (Decisão D1).",
+                        "silent_warning": True,
                     }
 
         try:

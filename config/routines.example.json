@@ -19,13 +19,16 @@
       },
       "cooldown_seconds": 3600,
       "on_error": "continue",
+      "voice_notification": false,
       "steps": [
         {
           "step_id": "step_time",
           "tool": "get_current_time",
           "parameters": {},
           "timeout_s": 8.0,
-          "speak_output": true
+          "speak_output": true,
+          "on_error": "continue",
+          "voice_notification": false
         },
         {
           "step_id": "step_weather",
@@ -34,14 +37,18 @@
             "city": "Sao Paulo"
           },
           "timeout_s": 25.0,
-          "speak_output": true
+          "speak_output": true,
+          "on_error": "continue",
+          "voice_notification": false
         },
         {
           "step_id": "step_metrics",
           "tool": "system_status",
           "parameters": {},
           "timeout_s": 8.0,
-          "speak_output": false
+          "speak_output": false,
+          "on_error": "continue",
+          "voice_notification": false
         }
       ]
     },
@@ -51,6 +58,7 @@
       "description": "Inicia aplicações de desenvolvimento e posiciona janelas na área de trabalho.",
       "enabled": false,
       "allow_sensitive": false,
+      "voice_notification": false,
       "trigger": {
         "type": "manual"
       },
@@ -67,7 +75,9 @@
             "app_name": "Visual Studio Code"
           },
           "timeout_s": 15.0,
-          "speak_output": false
+          "speak_output": false,
+          "on_error": "abort",
+          "voice_notification": false
         },
         {
           "step_id": "step_tile_windows",
@@ -78,7 +88,9 @@
             "count": 2
           },
           "timeout_s": 15.0,
-          "speak_output": false
+          "speak_output": false,
+          "on_error": "abort",
+          "voice_notification": false
         }
       ]
     }
