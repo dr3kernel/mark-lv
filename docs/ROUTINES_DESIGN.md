@@ -448,13 +448,131 @@ Homologação das decisões operacionais para a implementação isolada do Routi
 
 ## 14. Pré-requisitos antes da integração ao main.py (Checklist de Homologação)
 
-Antes de qualquer integração futura do motor e do agendador ao loop canônico de [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py), os seguintes 8 pré-requisitos técnicos e de segurança devem ser obrigatoriamente cumpridos e validados:
+Antes de qualquer integração futura do motor e do agendador ao loop canônico de [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py), os seguintes 10 pré-requisitos técnicos e de segurança devem ser obrigatoriamente cumpridos e validados:
 
-- [ ] **1. Aprovação Estrita para Quarentena e Ativação:** Os métodos `clear_quarantine` e `enable_routine` devem aceitar aprovação exclusivamente via `confirm_gate` real ou callable dinâmico que consulte o operador no instante exato da chamada; booleanos estáticos literais (`user_approval=True`) devem ser terminantemente proibidos e rejeitados no caminho de execução de produção, sendo tolerados unicamente em testes unitários através de flag explícita.
+- [ ] **1. Aprovação Estrita para Quarentena e Ativação:** Os métodos `clear_quarantine` e `enable_routine` devem aceitar aprovação exclusivamente via `confirm_gate` real ou callable dinâmico que consulte o operador no instante exato da chamada; booleanos estáticos literais (`user_approval=True`) devem ser terminantemente proibidos e rejeitados com `ValueError` no caminho de execução de produção, sendo tolerados unicamente em testes unitários através de flag explícita `allow_bool_for_testing=True` (Etapa 4.3 Fase B).
 - [ ] **2. Despacho Vigiado por Portão e Allowlist:** O adaptador que conecta o `tool_dispatcher` do motor às ferramentas reais do JARVIS deve passar todas as chamadas sem exceção pela verificação estrita de `ALLOWLIST_V1` e pelo portão centralizado [`core/confirm.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/confirm.py), sem desvios ou bypasses diretos.
-- [ ] **3. Proteção Contra Adulteração Externa de Arquivos:** Os arquivos `config/routines.json` e `config/routines.json.hash` devem ser explicitamente blindados contra modificação por ferramentas autônomas de manipulação de disco (`actions/file_controller.py`, `actions/dev_agent.py`, `actions/desktop.py` e controle de navegador).
+- [ ] **3. Proteção Contra Adulteração Externa de Arquivos:** Os caminhos `config/routines.json`, `config/routines.json.hash` e `memory/routines_ledger.json` devem ser explicitamente blindados contra modificação por ferramentas autônomas de manipulação de disco (`actions/file_controller.py`, `actions/dev_agent.py`, `actions/desktop.py` e controle de navegador) com bloqueio preventivo e auditoria de violação (Etapa 4.6).
 - [ ] **4. Quarentena de Rotinas Criadas por Voz (D6):** Qualquer ferramenta de voz que cadastre ou altere rotinas deve obrigatoriamente invocar `register_routine(..., created_via_voice=True)`, garantindo que a rotina nasça desabilitada e exija confirmação humana independente posterior no HUD/voz para ativação.
 - [ ] **5. Vinculação do Kill Switch aos Mecanismos de Emergência:** A tecla de atalho de emergência global ([`core/hotkey.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/hotkey.py)) e as intenções semânticas de interrupção por voz ([`core/semantic_intent.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/semantic_intent.py)) devem acionar imediatamente `engine.stop_all(reason="emergency_stop")` e `scheduler.pause()`.
 - [ ] **6. Conexão Fiel dos Predicados de Ocupação:** Ligar os callables injetados no motor e agendador aos campos reais de telemetria do host: `is_speech_in_progress` -> `lambda: getattr(self, "_is_speaking", False) or getattr(self, "_streaming_audio", False)`, `is_tool_in_flight` -> `lambda: getattr(self, "_tool_in_flight", False)` e `is_session_connected` -> `lambda: self.session is not None`.
-- [ ] **7. Política Default Off:** O motor e o agendador devem ser inicializados desativados por padrão (`enabled=False`), necessitando de inicialização explícita e supervisionada após a conexão estável da sessão Live.
+- [ ] **7. Política Default Off:** O motor e o agendador devem ser inicializados desativados por padrão (`enabled=False`), necessitando de configuração explícita em arquivo e habilitação supervisionada após a conexão estável da sessão Live.
 - [ ] **8. Teste Real Homologado e Supervisionado:** Execução supervisionada de ponta a ponta em ambiente de teste real (sessão Live ativa, áudio conectado, verificação de não interferência em conversação) antes da liberação de qualquer rotina com disparo automático.
+- [ ] **9. Endurecimento das Propriedades de Estado no Engine (Item 1i):** Exposição de propriedades públicas somente leitura `@property is_killed(self) -> bool` e `@property is_quarantined(self) -> bool` no `RoutineEngine`, eliminando o acesso direto a atributos internos protegidos (`_kill_switch_active` e `_quarantine`) a partir de consumidores externos.
+- [ ] **10. Blindagem de Acesso Direto a Arquivos de Rotina (Item 1j):** Restrição arquitetural no host impedindo que agentes executem rotinas sem passar pelo engine ou que alterem o ledger diretamente, garantindo a integridade HMAC-SHA256 e o isolamento de auditoria.
+
+---
+
+## 15. Integração ao main.py (Etapa 4.3 — Fase A: Planejamento Arquitetural)
+
+### 15.1 Objetivo e Limites de Escopo
+- **Objetivo:** Projetar detalhadamente a amarração supervisionada do `RoutineEngine` e `RoutineScheduler` no processo canônico [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py) do assistente JARVIS Mark LV, garantindo não interferência com o ciclo Live do Gemini, isolamento de falhas, respeito estrito à concorrência e conformidade com o modelo de segurança do assistente.
+- **Limites de Escopo na Fase A:** Estritamente planejamento e auditoria de código. Nenhuma alteração é feita em `main.py`, `core/routine_engine.py`, `core/routine_scheduler.py` ou qualquer outro arquivo de código-fonte nesta fase.
+
+### 15.2 Arquitetura de Integração: Módulo Adaptador `core/routine_host.py`
+Para manter o princípio da responsabilidade única e minimizar alterações em [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py) (estimativa de **15 a 25 linhas adicionadas no arquivo principal**), toda a amarração operacional é encapsulada em um componente isolado: `core/routine_host.py`.
+
+```
++-----------------------------------------------------------------------+
+|                              main.py                                  |
+|  - shutdown_event           - _is_speaking / _streaming_audio         |
+|  - _on_emergency_stop       - _tool_in_flight                         |
+|  - semantic_intent          - session (Live)                          |
++-----------------------------------+-----------------------------------+
+                                    | instancia / injeta
+                                    v
++-----------------------------------------------------------------------+
+|                       core/routine_host.py                            |
+|  - RoutineHostManager:                                                |
+|      * Injeção de predicados e relógios                               |
+|      * Inicialização condicional (config routines.enabled)             |
+|      * Criação isolada de RoutineEngine e RoutineScheduler            |
+|      * Adaptador de despacho vigiado (ALLOWLIST_V1 + confirm.py)       |
+|      * Ponte de interrupção e paradas de emergência                   |
++-------------------+-------------------------------+-------------------+
+                    |                               |
+                    v                               v
++-----------------------------------+   +-------------------------------+
+|     core/routine_engine.py        |   |    core/routine_scheduler.py |
+| - Validação de integridade HMAC   |   | - Loop assíncrono supervision |
+| - Execução passo a passo vigiada  |   | - Adiamento por ocupação      |
+| - Ledger local append-only        |   | - Fila estrita maxsize=5      |
+| - Circuit breaker e quarentena    |   | - Auto-pausa por falhas       |
++-----------------------------------+   +-------------------------------+
+```
+
+### 15.3 Auditoria das Estruturas Canônicas de `main.py`
+A auditoria minuciosa da versão canônica de [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py) estabeleceu as seguintes correspondências exatas de componentes:
+
+| Item Auditado | Arquivo e Localização | Comportamento Real e Decisão de Integração |
+| :--- | :--- | :--- |
+| **1a. Ciclo de Vida e TaskGroup** | [`main.py:3477-3546`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py#L3477-L3546) | O `async with TaskGroup() as tg` em `JarvisLive.run` é efêmero e específico da sessão Gemini Live conectada. Desconexões voluntárias (GoAway a cada 9–15 min) e quedas cancelam e desenrolam esse TaskGroup. **Decisão:** O scheduler **NÃO** deve ser alocado dentro desse TaskGroup efêmero; deve ser gerenciado no escopo superior da aplicação (`JarvisLive` loop externo), sobrevivendo a reconexões enquanto o predicado `is_session_connected()` bloqueia execuções durante o intervalo desconectado. |
+| **1b. Predicados de Ocupação** | [`main.py:798, 807, 958, 975, 2644, 3479`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py#L798) | - Fala: `lambda: getattr(self, "_is_speaking", False) or getattr(self, "_streaming_audio", False)`<br>- Ferramenta em voo: `lambda: getattr(self, "_tool_in_flight", False)`<br>- Sessão conectada: `lambda: getattr(self, "session", None) is not None`<br>- Modo offline: `not getattr(self, "_is_online", True)` |
+| **1c. Despacho de Ferramentas** | [`main.py:1693-1885`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py#L1693-L1885) | `_execute_tool` manipula timeouts (`TOOL_TIMEOUTS`), cancelamento via `task_manager`, verificação de política offline e despacha para handlers registrados. **Decisão:** O adaptador de despacho reutiliza os handlers do `_action_registry` sem instanciar `types.FunctionResponse` e sem sintetizar fala de retorno ao modelo Live, isolando a saída na auditoria da rotina. |
+| **1d. Portão de Confirmação** | [`core/confirm.py:83-116`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/confirm.py#L83-L116) | `request(action_name, description, run, undo, category, risk)` enfileira requisição para o HUD PyQt6 e aguarda resolução do operador. O adaptador do motor de rotinas invocará `request()` sempre que a ferramenta exigir confirmação ou for destrutiva. Em modo headless, se não houver callback de UI registrado, a requisição é negada por segurança. |
+| **1e. Paradas de Emergência** | [`main.py:1374, 1400, 3398`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py#L1374) | - Atalho global ([`core/hotkey.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/hotkey.py)) invoca `self._on_emergency_stop()`.<br>- Intenção semântica de cancelamento por voz invoca `self.semantic_intent.classify()` com ação `stop`.<br>**Decisão:** Ambos os pontos invocarão `routine_host.emergency_stop()`, acionando `engine.stop_all(reason="emergency_stop")` e `scheduler.pause()`. |
+| **1f. Encerramento Gracioso** | [`main.py:3426, 3556-3575`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py#L3426) | `self._shutdown_event` é acionado no encerramento da aplicação ou fechamento de janela. O shutdown ordenado chamará `await routine_host.shutdown(timeout=5.0)`. |
+| **1g. Flag e Configurações** | [`memory/config_manager.py:27`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/memory/config_manager.py#L27) | `config/api_keys.json` ou `config/routines_config.json`. A flag `routines.enabled` será `False` por padrão. Arquivos de configuração de rotinas e ledger permanecerão fora de controle remoto via `.gitignore`. |
+| **1h. Modo Offline e Headless** | [`main.py:975, 1460`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py#L975) | Em modo offline (`_is_online=False`), ferramentas que dependem de rede são rejeitadas pelo engine (`evaluate_step_offline`). O boot de rotinas aguarda obrigatoriamente a sessão Live estar conectada, portanto não dispara offline. Em modo headless, qualquer confirmação de operador sem HUD falha por recusa preventiva. |
+| **1i. Endurecimento do Engine** | [`core/routine_engine.py:340, 348`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/routine_engine.py#L340) | Adicionar propriedades `@property is_killed` e `@property is_quarantined`. Proibir booleanos literais em `clear_quarantine` e `enable_routine` em produção (aceitar apenas callable/portão com `allow_bool_for_testing=True` para suíte de testes). |
+| **1j. Blindagem de Escrita** | [`actions/file_controller.py:100`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/actions/file_controller.py#L100) | Impedir que chamadas a ferramentas de arquivo alterem `config/routines.json`, `config/routines.json.hash` ou `memory/routines_ledger.json`. |
+
+### 15.4 Ciclo de Vida e Ordem de Inicialização e Encerramento
+1. **Instanciação (Boot de `JarvisLive.__init__`):**
+   - Leitura de `config/routines_config.json` ou `config_manager`. Se `routines.enabled == False`, o subsistema permanece inativo (`RoutineHostManager` em modo bypass).
+   - Se habilitado, instancia `RoutineEngine` com `clock` canônico e `ALLOWLIST_V1`.
+   - Instancia `RoutineScheduler` injetando `engine` e os predicados de ocupação do `JarvisLive`.
+2. **Ativação da Aplicação (`JarvisLive.run`):**
+   - No loop principal de aplicação, antes de entrar na conexão Live: inicializa a task do `scheduler` via `asyncio.create_task(scheduler.run())`.
+   - Quando a sessão Live conecta (`is_session_connected() == True`), o scheduler detecta o estado e, após o atraso de boot de 15 segundos, processa o evento de boot.
+3. **Resiliência a Quedas e Reconexões (GoAway):**
+   - Quando o `TaskGroup` da sessão Live é finalizado para reconexão voluntária ou transitória, o `scheduler.run()` continua ativo no loop de eventos.
+   - Como `self.session` torna-se `None`, `is_session_connected()` retorna `False`, impedindo qualquer disparo enquanto a reconexão estiver em progresso.
+   - Assim que o novo `TaskGroup` estabelece uma nova sessão, `is_session_connected()` retorna `True` e o agendamento retoma sem saltos ou disparos perdidos executados indevidamente.
+4. **Encerramento Gracioso (`shutdown_jarvis` / fechamento do HUD):**
+   - `self._shutdown_event.set()` é sinalizado.
+   - O host invoca `await routine_host.shutdown(timeout=5.0)`.
+   - `scheduler.shutdown()` cancela cooperativamente rotinas em voo, espera até 5 s e desativa a task do loop.
+
+### 15.5 Plano de Execução das Próximas Etapas
+
+```mermaid
+flowchart TD
+    A["Etapa 4.3 Fase A<br/>Planejamento Arquitetural (Atual)"] --> B["Etapa 4.3 Fase B<br/>Endurecimento do Engine e Scheduler"]
+    B --> C["Etapa 4.4<br/>Criação de core/routine_host.py e Amarração no main.py"]
+    C --> D["Etapa 4.5<br/>Ferramentas de Voz para Gerenciamento (D6)"]
+    D --> E["Etapa 4.6<br/>Blindagem de Escrita em Ferramentas de Arquivo"]
+    E --> F["Etapa 4.7<br/>Homologação e Teste Real Supervisionado"]
+```
+
+1. **Etapa 4.3 — Fase B (Endurecimento do Engine e Scheduler):**
+   - Implementação das propriedades `@property is_killed` e `@property is_quarantined` em `RoutineEngine`.
+   - Modificação de `clear_quarantine` e `enable_routine` para exigir `confirm_gate` ou callable em produção, recusando `bool` solto a menos que `allow_bool_for_testing=True` seja passado explicitamente.
+   - Atualização e expansão de `tests/test_routine_engine.py` e `tests/test_routine_scheduler.py` cobrindo o novo contrato.
+2. **Etapa 4.4 (Criação de `core/routine_host.py` e Amarração em `main.py`):**
+   - Criação do componente `RoutineHostManager` em `core/routine_host.py`.
+   - Amarração mínima em `main.py` (cerca de 20 linhas), com flag `routines.enabled` desligada por padrão.
+   - Testes unitários com mock de host validando todo o ciclo de vida.
+3. **Etapa 4.5 (Ferramentas de Gerenciamento de Rotina por Voz — D6):**
+   - Implementação das ferramentas de consulta e cadastro via voz.
+   - Garantia de que rotinas registradas por voz recebam `created_via_voice=True`, nascendo desabilitadas e aguardando aprovação explícita.
+4. **Etapa 4.6 (Blindagem de Escrita de Arquivos):**
+   - Adição de salvaguarda de integridade em `actions/file_controller.py`, `actions/dev_agent.py` e `actions/desktop.py` para impedir modificação dos arquivos `config/routines.json*` e `memory/routines_ledger.json`.
+5. **Etapa 4.7 (Homologação e Teste Real Supervisionado):**
+   - Execução do protocolo com operador presente, ativando `routines.enabled=True`, validando disparos pontuais, adiamento em fala e resposta ao atalho de emergência.
+
+### 15.6 Protocolo de Teste Real Supervisionado (Checklist Pré-Liberação)
+- [ ] **T1. Partida com Flag Desligada:** Verificar que com `routines.enabled=False` o JARVIS inicia normalmente sem instanciar tasks de rotinas.
+- [ ] **T2. Boot Supervisionado com Sessão Conectada:** Com flag ativada e rotina de boot cadastrada (somente leitura), verificar que o boot só dispara 15 s após a sessão Live estar conectada.
+- [ ] **T3. Não Interferência na Conversação:** Iniciar fala contínua com o JARVIS no instante do tick de uma rotina; verificar no log que o scheduler adia o disparo (`is_speech_in_progress == True`).
+- [ ] **T4. Validação de Concorrência:** Garantir que nenhuma rotina execute enquanto uma ferramenta Live estiver em execução pelo usuário (`_tool_in_flight == True`).
+- [ ] **T5. Teste do Atalho de Emergência:** Disparar uma rotina de passos múltiplos e pressionar a tecla de parada de emergência global; verificar parada imediata no motor e pausa no agendador.
+- [ ] **T6. Teste de Sobrevivência a GoAway:** Forçar reconnect da sessão Live do Gemini; verificar que o loop do scheduler não é derrubado e retoma normalmente na nova sessão.
+
+### 15.7 Plano de Reversão e Riscos
+- **Risco 1: Conflito de Concorrência no Despacho de Ferramentas:**
+  - *Mitigação:* O adaptador consulta `_tool_in_flight` antes de despachar e aciona um lock cooperativo durante a execução do passo.
+- **Risco 2: Latência no Loop do Scheduler:**
+  - *Mitigação:* Nenhuma chamada I/O síncrona ou de rede é feita na thread do loop; o fsync do ledger é delegado ou protegido por timeout.
+- **Plano de Reversão Imediato:**
+  - Em caso de qualquer comportamento imprevisto em produção, a flag `routines.enabled` em `config/routines_config.json` ou `config/api_keys.json` é alternada para `False`, neutralizando completamente o subsistema de rotinas sem necessidade de rebuild ou reinstalação do software.
