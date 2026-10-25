@@ -299,24 +299,13 @@ Uma rotina é uma estrutura puramente declarativa serializada em JSON:
   1. `open_app` (app: "Visual Studio Code").
   2. `open_app` (app: "Google Chrome").
   3. `window_manager` (action: "tile", layout: "side_by_side", count: 2).
-  4. `computer_settings` (action: "volume", value: "30").
 - **Risco:** Baixo (Reversível; organização de ambiente local).
 
-### Exemplo 3: Modo Foco / Concentração
-- **Gatilho:** Comando de voz ("modo foco").
-- **Passos:**
-  1. `computer_settings` (action: "volume", value: "15").
-  2. `manage_clap_detector` (action: "disable").
-  3. `window_manager` (action: "maximize_active").
-- **Risco:** Baixo (Reversível).
-
-### Exemplo 4: Encerramento do Dia
+### Exemplo 3: Encerramento do Dia
 - **Gatilho:** Horário diário (23:00) ou voz ("encerrar o dia").
 - **Passos:**
-  1. `system_status` (coleta resumo final de métricas).
-  2. `manage_clap_detector` (action: "enable", claps_needed: 2).
-  3. `computer_settings` (action: "brightness", value: "20").
-  4. `computer_settings` (action: "volume", value: "10").
+  1. `system_status` (coleta resumo final de métricas operacionais).
+  2. `reminder` (agenda revisão matinal de tarefas pendentes).
 - **Risco:** Baixo (Reversível).
 
 ---
@@ -325,7 +314,7 @@ Uma rotina é uma estrutura puramente declarativa serializada em JSON:
 
 1. **Política de Despacho de Confirmação:** Se uma rotina agendada para horário em que o usuário está ausente solicitar uma ação irreversível, o portão de confirmação deve expirar por timeout com cancelamento silencioso ou emitir alerta sonoro no ambiente? *(Recomendação: timeout de 60s com cancelamento seguro e registro no log).*
 2. **Persistência de Agendamento do SO vs. Motor Interno:** Devemos manter lembretes e alarmes simples delegados ao Task Scheduler do Windows (`actions/reminder.py`) e utilizar o motor interno exclusivamente para rotinas multi-passos, ou unificar tudo no motor interno? *(Recomendação: manter `reminder.py` independente para garantias do SO e usar o motor interno para as rotinas complexas).*
-3. **Comportamento em Falha de Passo Intermediário:** Para passos não críticos (ex: consulta de clima offline), a rotina deve prosseguir com os passos seguintes ou abortar por completo? *(Recomendação: parâmetro declarativo `"on_error": "continue" | "abort"` definido por rotina).*
+3. **Comportamento em Falha de Passo Intermediário:** Para passos não críticos (ex: consulta de clima offline), a rotina deve prosseguir com os passos seguintes ou abortar por completo? *(Recomendação: parâmetro declarativo `"on_error": "continue" | "abort"` definido por rotina e por passo).*
 4. **Armazenamento de Rotinas:** Confirmar se `config/routines.json` permanece descompactado em texto plano para fácil inspeção do usuário ou se requer validação por hash/assinatura HMAC para impedir adulteração externa. *(Recomendação: JSON legível com validação rigorosa de JSON Schema no carregamento).*
 5. **Impacto no Tempo de Boot:** Rotinas com gatilho `boot` devem aguardar um período de estabilização (ex: 15s) após o término da inicialização do Gemini Live para não competir por CPU e áudio com o briefing? *(Recomendação: atraso escalonado de segurança de 15 segundos).*
 
@@ -333,12 +322,12 @@ Uma rotina é uma estrutura puramente declarativa serializada em JSON:
 
 ## 12. Decisões do Usuário (Etapa 4.1)
 
-Com base na auditoria da Etapa 4.0, ficam homologadas as seguintes decisões diretivas para a implementação do núcleo do motor de rotinas na v1:
+Com base na auditoria da Etapa 4.0, ficam homologadas as seguintes decisões diretivas (D1 a D7) para a implementação do núcleo do motor de rotinas na v1:
 
-- **D1 (Timeout de Confirmação Humana):** Qualquer ação que exija confirmação humana sem resposta do usuário em 60 segundos é cancelada com segurança (`cancelled`), registrada no log de auditoria e sinalizada para aviso silencioso no HUD (sem emitir síntese de voz); a ação nunca é executada por timeout sob nenhuma circunstância.
-- **D2 (Divisão de Responsabilidade de Agendamento):** Lembretes pontuais simples permanecem sob o Windows Task Scheduler via [`actions/reminder.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/actions/reminder.py). O motor de rotinas interno destina-se exclusivamente a sequências multi-passos coordenadas.
-- **D3 (Política de Erro Estrita por Passo):** A política padrão para passos com falha é `"on_error": "abort"`. A opção `"continue"` só é admitida se declarada explicitamente no JSON da rotina e unicamente para passos cujas ferramentas pertençam à classe de **Somente Leitura**; qualquer tentativa de declarar `"continue"` em ferramenta com efeitos colaterais ou reversível/externa é rejeitada na validação.
-- **D4 (Integridade e Quarentena Automática):** Armazenamento em JSON legível acompanhado de arquivo de integridade separado (`config/routines.hash` com SHA-256/HMAC). Qualquer divergência de hash, corrupção sintática ou adulteração detectada no boot ou na recarga coloca imediatamente todas as rotinas em **quarentena** (todas desabilitadas, evento registrado em log de segurança e exigência de reaprovação explícita do usuário).
-- **D5 (Proteção de Boot e Despacho Limpo):** Rotinas com gatilho de inicialização (`boot`) aguardam um atraso configurável (padrão de 15 segundos) após o estabelecimento da sessão Live e nunca disparam enquanto houver fala do assistente em curso (`speech_in_progress == True`) ou ferramenta em execução (`tool_in_flight == True`).
-- **D6 (Defesa contra Prompt Injection):** Qualquer rotina criada ou alterada por comando de voz nasce obrigatoriamente desabilitada (`"enabled": false`), exigindo confirmação explícita posterior do usuário para ativação.
-- **D7 (Allowlist Estrita da v1):** Apenas 13 ferramentas homologadas são aceitas pelo motor: `get_current_time`, `system_status`, `recall_memory`, `weather_report`, `web_search`, `flight_finder`, `window_manager`, `open_app`, `video_player`, `youtube_video`, `reminder`, `manage_monitor`, `save_memory`. Qualquer outra ferramenta fora dessa lista é rejeitada na validação (negar por padrão). As ferramentas `screen_process` e `close_camera` exigem adicionalmente `"allow_sensitive": true` na rotina e são proibidas em gatilhos automáticos (`boot` e `schedule`).
+- **D1:** Ação que exija confirmação sem resposta em 60 s: cancelar com segurança, registrar na auditoria e sinalizar aviso silencioso (sem voz); nunca executar por timeout.
+- **D2:** Lembretes simples continuam no Windows Task Scheduler (`actions/reminder.py`); o motor trata sequências de vários passos.
+- **D3:** Por passo: `on_error` "abort" por padrão; "continue" só se declarado e apenas em passos de somente leitura.
+- **D4:** JSON com validação de esquema estrita e verificação de integridade; divergência: quarentena (rotinas desabilitadas, log, reaprovação explícita do usuário).
+- **D5:** Rotinas de boot aguardam atraso configurável (padrão 15 s) após a sessão Live conectar e nunca iniciam durante fala em curso ou ferramenta em voo.
+- **D6:** Rotinas criadas ou editadas por voz nascem desabilitadas e só ativam após confirmação explícita do usuário.
+- **D7:** Allowlist v1: `get_current_time`, `system_status`, `recall_memory`, `weather_report`, `web_search`, `flight_finder`, `window_manager`, `open_app`, `video_player`, `youtube_video`, `reminder`, `manage_monitor`, `save_memory`. Qualquer outra ferramenta é recusada na validação. `screen_process` e `close_camera` só com `allow_sensitive` e nunca em gatilhos automáticos.
