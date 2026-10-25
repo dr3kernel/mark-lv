@@ -5,9 +5,11 @@ Testes determinísticos sem rede, áudio ou tempo real.
 Utiliza injeção de despachante falso, relógio mockado e confirmação controlada.
 """
 
+import ast
 import asyncio
 import json
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -664,9 +666,9 @@ def test_quarantine_requires_explicit_user_approval(temp_engine_paths):
     engine.clear_quarantine(user_approval=lambda: True)
     assert engine._quarantine is False
 
-    # 4. Compatibilidade via lift_quarantine_with_approval
+    # 4. Compatibilidade via lift_quarantine_with_approval (usando callable ou allow_bool_for_testing)
     engine._apply_quarantine("Teste 2")
-    engine.lift_quarantine_with_approval(user_approval=True)
+    engine.lift_quarantine_with_approval(user_approval=lambda: True)
     assert engine._quarantine is False
 
 
@@ -692,8 +694,8 @@ def test_enable_routine_requires_explicit_user_approval(temp_engine_paths):
     with pytest.raises(RoutineSecurityError, match="requer aprovação explícita"):
         engine.enable_routine("disabled_routine", user_approval=False)
 
-    # Com aprovação explícita: ativado
-    ok = engine.enable_routine("disabled_routine", user_approval=True)
+    # Com aprovação explícita via callable: ativado
+    ok = engine.enable_routine("disabled_routine", user_approval=lambda: True)
     assert ok is True
     assert engine.get_routine("disabled_routine").enabled is True
 
@@ -767,4 +769,185 @@ def test_example_routines_json_validity():
         for s in routine.steps:
             assert s.voice_notification is False
             assert s.tool in ALLOWLIST_V1
+
+
+# ── Testes de Endurecimento da Etapa 4.3 Fase B (H1, H2, H4) ─────────────────
+
+def test_public_properties_is_killed_and_is_quarantined(temp_engine_paths):
+    """H1: is_killed e is_quarantined são propriedades públicas somente leitura."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    # Estado inicial limpo
+    assert engine.is_killed is False
+    assert engine.is_quarantined is False
+
+    # Kill switch
+    engine.stop_all(reason="teste_emergencia")
+    assert engine.is_killed is True
+
+    engine.resume_from_kill_switch()
+    assert engine.is_killed is False
+
+    # Quarentena
+    engine._apply_quarantine("Teste de quarentena")
+    assert engine.is_quarantined is True
+
+    engine.clear_quarantine(user_approval=lambda: True)
+    assert engine.is_quarantined is False
+
+    # Somente leitura: não podem receber atribuição direta
+    with pytest.raises(AttributeError):
+        engine.is_killed = True  # type: ignore
+
+    with pytest.raises(AttributeError):
+        engine.is_quarantined = True  # type: ignore
+
+
+def test_boolean_user_approval_rejected_in_production(temp_engine_paths):
+    """H2: Booleano solto é terminantemente recusado em clear_quarantine e enable_routine."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    data = {
+        "id": "disabled_test",
+        "name": "Disabled Test",
+        "enabled": False,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+
+    # 1. clear_quarantine com booleano sem allow_bool_for_testing
+    engine._apply_quarantine("Bloqueio de teste")
+    with pytest.raises(RoutineSecurityError, match="allow_bool_for_testing"):
+        engine.clear_quarantine(user_approval=True)
+
+    with pytest.raises(RoutineSecurityError, match="allow_bool_for_testing"):
+        engine.clear_quarantine(user_approval=False)
+
+    # Com allow_bool_for_testing=True explícito
+    assert engine.clear_quarantine(user_approval=True, allow_bool_for_testing=True) is True
+    assert engine.is_quarantined is False
+
+    # 2. enable_routine com booleano sem allow_bool_for_testing
+    with pytest.raises(RoutineSecurityError, match="allow_bool_for_testing"):
+        engine.enable_routine("disabled_test", user_approval=True)
+
+    with pytest.raises(RoutineSecurityError, match="allow_bool_for_testing"):
+        engine.enable_routine("disabled_test", user_approval=False)
+
+    # Com allow_bool_for_testing=True explícito
+    assert engine.enable_routine("disabled_test", user_approval=True, allow_bool_for_testing=True) is True
+    assert engine.get_routine("disabled_test").enabled is True
+
+
+def test_approval_callables_and_exceptions(temp_engine_paths):
+    """H2: Avaliação estrita de callables (aprovação, rejeição e exceção)."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    data = {
+        "id": "rot_call",
+        "name": "Rot Call",
+        "enabled": False,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+
+    def failing_callback():
+        raise RuntimeError("Falha inesperada no prompt de confirmação")
+
+    # Rejeição por callable que retorna False
+    engine._apply_quarantine("Teste")
+    with pytest.raises(RoutineSecurityError):
+        engine.clear_quarantine(user_approval=lambda: False)
+
+    # Rejeição por callable que levanta exceção
+    with pytest.raises(RoutineSecurityError):
+        engine.clear_quarantine(user_approval=failing_callback)
+
+    # Sucesso por callable que retorna True
+    assert engine.clear_quarantine(user_approval=lambda: True) is True
+
+    # Rejeição por callable com exceção em enable_routine
+    with pytest.raises(RoutineSecurityError):
+        engine.enable_routine("rot_call", user_approval=failing_callback)
+
+    # Sucesso por callable verdadeiro
+    assert engine.enable_routine("rot_call", user_approval=lambda: True) is True
+
+
+@pytest.mark.asyncio
+async def test_async_clear_quarantine_and_enable_routine(temp_engine_paths):
+    """H2: Versões assíncronas aclear_quarantine e aenable_routine com confirm_gate."""
+    config_p, ledger_p = temp_engine_paths
+
+    gate_calls = []
+
+    def fake_gate(name, desc, details, on_confirm):
+        gate_calls.append(name)
+        on_confirm()
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok", confirm_gate=fake_gate)
+
+    data = {
+        "id": "rot_async",
+        "name": "Rot Async",
+        "enabled": False,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    }
+    engine.register_routine(data)
+
+    # 1. aclear_quarantine: booleano solto recusado
+    engine._apply_quarantine("Quarentena async")
+    with pytest.raises(RoutineSecurityError, match="allow_bool_for_testing"):
+        await engine.aclear_quarantine(user_approval=True)
+
+    # Resolução via confirm_gate quando user_approval é None
+    ok_q = await engine.aclear_quarantine()
+    assert ok_q is True
+    assert engine.is_quarantined is False
+    assert "clear_quarantine" in gate_calls
+
+    # 2. aenable_routine: booleano solto recusado (fora de quarentena)
+    with pytest.raises(RoutineSecurityError, match="allow_bool_for_testing"):
+        await engine.aenable_routine("rot_async", user_approval=True)
+
+    ok_en = await engine.aenable_routine("rot_async")
+    assert ok_en is True
+    assert engine.get_routine("rot_async").enabled is True
+    assert "enable_routine_rot_async" in gate_calls
+
+
+def test_contract_allow_bool_for_testing_confined_to_engine():
+    """H4 / Gate 5: Varre core/ garantindo que allow_bool_for_testing não é usado fora da definição no engine."""
+    core_dir = Path("core")
+    assert core_dir.exists() and core_dir.is_dir()
+
+    for py_file in core_dir.glob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        if "allow_bool_for_testing" in text:
+            assert py_file.name == "routine_engine.py", (
+                f"Uso proibido de allow_bool_for_testing encontrado em módulo de produção não autorizado: {py_file.name}"
+            )
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                # Na definição de funções/métodos, o valor default deve ser estritamente False
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                        if arg.arg == "allow_bool_for_testing":
+                            assert isinstance(default, ast.Constant) and default.value is False, (
+                                f"Default permissivo de allow_bool_for_testing em {node.name}: {getattr(default, 'value', default)}"
+                            )
+                # Em chamadas de função, não pode passar literal True
+                elif isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "allow_bool_for_testing":
+                            if isinstance(kw.value, ast.Constant):
+                                assert kw.value.value is not True, (
+                                    "Chamada com allow_bool_for_testing=True proibida em código de produção do core/"
+                                )
 

@@ -20,6 +20,7 @@ import asyncio
 import copy
 import dataclasses
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -356,6 +357,16 @@ class RoutineEngine:
             self.log_audit("INTEGRITY_READ_ERROR", {"error": str(e)})
             return False
 
+    @property
+    def is_killed(self) -> bool:
+        """Indica se o kill switch de emergência está ativado (somente leitura, H1)."""
+        return self._kill_switch_active
+
+    @property
+    def is_quarantined(self) -> bool:
+        """Indica se o motor de rotinas está em quarentena (somente leitura, H1)."""
+        return self._quarantine
+
     def _apply_quarantine(self, reason: str) -> None:
         self._quarantine = True
         self._quarantine_reason = reason
@@ -363,17 +374,29 @@ class RoutineEngine:
             r.enabled = False
         self.log_audit("QUARANTINE_ENGAGED", {"reason": reason})
 
-    def clear_quarantine(self, user_approval: bool | Callable[[], bool] | None = None) -> bool:
-        """Desativa a quarentena mediante aprovação explícita do usuário (Decisão D4)."""
-        approved = False
-        if callable(user_approval):
+    def clear_quarantine(
+        self,
+        user_approval: bool | Callable[[], bool] | None = None,
+        *,
+        allow_bool_for_testing: bool = False,
+    ) -> bool:
+        """Desativa a quarentena mediante aprovação explícita do usuário (Decisão D4 e H2)."""
+        if isinstance(user_approval, bool):
+            if not allow_bool_for_testing:
+                self.log_audit("QUARANTINE_LIFT_DENIED", {"reason": "Booleanos literais não são permitidos em produção."})
+                raise RoutineSecurityError(
+                    "Desativação de quarentena exige aprovação explícita via callable no momento da chamada; "
+                    "booleanos literais só são aceitos em testes com allow_bool_for_testing=True."
+                )
+            approved = user_approval
+        elif callable(user_approval):
             try:
                 approved = bool(user_approval())
             except Exception as e:
                 self.log_audit("QUARANTINE_LIFT_CALLBACK_ERROR", {"error": str(e)})
                 approved = False
-        elif user_approval is True:
-            approved = True
+        else:
+            approved = False
 
         if not approved:
             self.log_audit("QUARANTINE_LIFT_DENIED", {"reason": "Aprovação explícita do usuário não fornecida."})
@@ -384,9 +407,53 @@ class RoutineEngine:
         self.log_audit("QUARANTINE_LIFTED_BY_USER", {})
         return True
 
-    def lift_quarantine_with_approval(self, user_approval: bool | Callable[[], bool] = True) -> None:
+    def lift_quarantine_with_approval(
+        self,
+        user_approval: bool | Callable[[], bool] = False,
+        *,
+        allow_bool_for_testing: bool = False,
+    ) -> None:
         """Exige reaprovação explícita do usuário para desativar a quarentena."""
-        self.clear_quarantine(user_approval=user_approval)
+        self.clear_quarantine(user_approval=user_approval, allow_bool_for_testing=allow_bool_for_testing)
+
+    async def aclear_quarantine(
+        self,
+        user_approval: bool | Callable[[], Any] | None = None,
+        *,
+        allow_bool_for_testing: bool = False,
+        timeout_s: float = 60.0,
+    ) -> bool:
+        """Versão assíncrona para desativação de quarentena com suporte a confirm_gate assíncrono (H2)."""
+        if isinstance(user_approval, bool):
+            if not allow_bool_for_testing:
+                self.log_audit("QUARANTINE_LIFT_DENIED", {"reason": "Booleanos literais não são permitidos em produção."})
+                raise RoutineSecurityError(
+                    "Desativação de quarentena exige aprovação explícita via callable/gate; "
+                    "booleanos literais só são aceitos em testes com allow_bool_for_testing=True."
+                )
+            approved = user_approval
+        elif callable(user_approval):
+            try:
+                res = user_approval()
+                if asyncio.iscoroutine(res) or inspect.isawaitable(res):
+                    res = await res
+                approved = bool(res)
+            except Exception as e:
+                self.log_audit("QUARANTINE_LIFT_CALLBACK_ERROR", {"error": str(e)})
+                approved = False
+        elif user_approval is None and self.confirm_gate is not None:
+            approved = await self._request_gate_approval("clear_quarantine", "Desativar quarentena de rotinas", timeout_s=timeout_s)
+        else:
+            approved = False
+
+        if not approved:
+            self.log_audit("QUARANTINE_LIFT_DENIED", {"reason": "Aprovação explícita do usuário não fornecida."})
+            raise RoutineSecurityError("Desativação de quarentena exige aprovação explícita do usuário.")
+
+        self._quarantine = False
+        self._quarantine_reason = ""
+        self.log_audit("QUARANTINE_LIFTED_BY_USER", {})
+        return True
 
     # ── Persistência Atômica e Armazenamento ─────────────────────────────────
 
@@ -515,22 +582,84 @@ class RoutineEngine:
         self.log_audit("ROUTINE_REGISTERED", {"id": routine.id, "enabled": routine.enabled, "via_voice": created_via_voice})
         return routine
 
-    def enable_routine(self, routine_id: str, user_approval: bool | Callable[[], bool] | None = None) -> bool:
-        """Habilita uma rotina mediante aprovação explícita do usuário (Decisões D4 e D6)."""
+    def enable_routine(
+        self,
+        routine_id: str,
+        user_approval: bool | Callable[[], bool] | None = None,
+        *,
+        allow_bool_for_testing: bool = False,
+    ) -> bool:
+        """Habilita uma rotina mediante aprovação explícita do usuário (Decisões D4, D6 e H2)."""
         if self._quarantine:
             raise RoutineQuarantineError(f"Sistema em quarentena: {self._quarantine_reason}")
         if routine_id not in self._routines:
             return False
 
-        approved = False
-        if callable(user_approval):
+        if isinstance(user_approval, bool):
+            if not allow_bool_for_testing:
+                self.log_audit("ENABLE_ROUTINE_DENIED", {"id": routine_id, "reason": "Booleanos literais não são permitidos em produção."})
+                raise RoutineSecurityError(
+                    f"Ativação da rotina '{routine_id}' requer aprovação explícita via callable; "
+                    "booleanos literais só são aceitos em testes com allow_bool_for_testing=True."
+                )
+            approved = user_approval
+        elif callable(user_approval):
             try:
                 approved = bool(user_approval())
             except Exception as e:
                 self.log_audit("ENABLE_ROUTINE_APPROVAL_ERROR", {"id": routine_id, "error": str(e)})
                 approved = False
-        elif user_approval is True:
-            approved = True
+        else:
+            approved = False
+
+        if not approved:
+            self.log_audit("ENABLE_ROUTINE_DENIED", {"id": routine_id, "reason": "Aprovação explícita do usuário não fornecida."})
+            raise RoutineSecurityError(f"Ativação da rotina '{routine_id}' requer aprovação explícita do usuário.")
+
+        self._routines[routine_id].enabled = True
+        self.save_routines()
+        self.log_audit("ROUTINE_ENABLED", {"id": routine_id})
+        return True
+
+    async def aenable_routine(
+        self,
+        routine_id: str,
+        user_approval: bool | Callable[[], Any] | None = None,
+        *,
+        allow_bool_for_testing: bool = False,
+        timeout_s: float = 60.0,
+    ) -> bool:
+        """Versão assíncrona para habilitação de rotina com suporte a confirm_gate assíncrono (H2)."""
+        if self._quarantine:
+            raise RoutineQuarantineError(f"Sistema em quarentena: {self._quarantine_reason}")
+        if routine_id not in self._routines:
+            return False
+
+        if isinstance(user_approval, bool):
+            if not allow_bool_for_testing:
+                self.log_audit("ENABLE_ROUTINE_DENIED", {"id": routine_id, "reason": "Booleanos literais não são permitidos em produção."})
+                raise RoutineSecurityError(
+                    f"Ativação da rotina '{routine_id}' requer aprovação explícita via callable/gate; "
+                    "booleanos literais só são aceitos em testes com allow_bool_for_testing=True."
+                )
+            approved = user_approval
+        elif callable(user_approval):
+            try:
+                res = user_approval()
+                if asyncio.iscoroutine(res) or inspect.isawaitable(res):
+                    res = await res
+                approved = bool(res)
+            except Exception as e:
+                self.log_audit("ENABLE_ROUTINE_APPROVAL_ERROR", {"id": routine_id, "error": str(e)})
+                approved = False
+        elif user_approval is None and self.confirm_gate is not None:
+            approved = await self._request_gate_approval(
+                f"enable_routine_{routine_id}",
+                f"Ativar rotina '{routine_id}'",
+                timeout_s=timeout_s,
+            )
+        else:
+            approved = False
 
         if not approved:
             self.log_audit("ENABLE_ROUTINE_DENIED", {"id": routine_id, "reason": "Aprovação explícita do usuário não fornecida."})
@@ -688,22 +817,30 @@ class RoutineEngine:
             return await res
         return res
 
-    async def _request_confirmation_with_timeout(self, step: RoutineStep, timeout_s: float = 60.0) -> bool:
-        """D1: Aguarda confirmação no máximo por timeout_s (60s). Se expirar, retorna False."""
+    async def _request_gate_approval(
+        self,
+        action_name: str,
+        description: str,
+        details: str = "",
+        timeout_s: float = 60.0,
+    ) -> bool:
+        """Aguarda confirmação no máximo por timeout_s via confirm_gate. Se expirar ou falhar, retorna False."""
+        if self.confirm_gate is None:
+            return False
+
         loop = asyncio.get_running_loop()
         done_event = asyncio.Event()
         approval_result = {"approved": False}
 
-        def on_resolve(approved: bool):
-            approval_result["approved"] = approved
+        def on_resolve(approved: bool = True):
+            approval_result["approved"] = bool(approved)
             loop.call_soon_threadsafe(done_event.set)
 
         try:
-            # Chama o confirm_gate injetado
             self.confirm_gate(
-                f"routine_{step.step_id}",
-                f"Rotina: {step.tool}",
-                f"Parâmetros: {step.parameters}",
+                action_name,
+                description,
+                details,
                 lambda: on_resolve(True),
             )
         except Exception as e:
@@ -714,8 +851,16 @@ class RoutineEngine:
             await asyncio.wait_for(done_event.wait(), timeout=timeout_s)
             return approval_result["approved"]
         except asyncio.TimeoutError:
-            # D1: Timeout cancela com segurança e silêncio
             return False
+
+    async def _request_confirmation_with_timeout(self, step: RoutineStep, timeout_s: float = 60.0) -> bool:
+        """D1: Aguarda confirmação no máximo por timeout_s (60s). Se expirar, retorna False."""
+        return await self._request_gate_approval(
+            f"routine_{step.step_id}",
+            f"Rotina: {step.tool}",
+            f"Parâmetros: {step.parameters}",
+            timeout_s=timeout_s,
+        )
 
     # ── Agendador Determinístico e Tick (Decisões D5 e Horários) ──────────────
 

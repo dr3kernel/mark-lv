@@ -287,7 +287,32 @@ class RoutineScheduler:
         for eid in expired_ids:
             self._deferred_tracker.pop(eid, None)
 
-    # ── Loop Principal e Processamento (Decisões B1, B2, B4, B7, B9) ─────────
+    def _is_engine_blocked(self) -> bool:
+        """Verifica se o motor de rotinas está bloqueado com falha segura (Decisão B7 e H3).
+        
+        Se a propriedade is_killed ou is_quarantined não existir ou levantar exceção,
+        trata o motor como bloqueado (fail-closed), registra a auditoria com o evento
+        'engine_contract_violation' e não dispara rotinas (sem derrubar o loop).
+        """
+        try:
+            if not hasattr(self.engine, "is_killed") or not hasattr(self.engine, "is_quarantined"):
+                self.log_audit("ROUTINE_ENGINE_CONTRACT_VIOLATION", {
+                    "event": "engine_contract_violation",
+                    "reason": "Engine não implementa as propriedades públicas 'is_killed' ou 'is_quarantined'.",
+                })
+                return True
+
+            is_killed = bool(self.engine.is_killed)
+            is_quarantined = bool(self.engine.is_quarantined)
+            return is_killed or is_quarantined
+        except Exception as exc:
+            self.log_audit("ROUTINE_ENGINE_CONTRACT_VIOLATION", {
+                "event": "engine_contract_violation",
+                "error": str(exc),
+            })
+            return True
+
+    # ── Loop Principal e Processamento (Decisões B1, B2, B4, B7, B9, H3) ─────
 
     async def _run_loop(self) -> None:
         """Loop contínuo de verificação temporal e despacho supervisionado."""
@@ -297,17 +322,8 @@ class RoutineScheduler:
                     await self.sleep_fn(self.check_interval_seconds)
                     continue
 
-                # Decisão B7: Verificação de Kill Switch e Quarentena
-                is_killed = (
-                    getattr(self.engine, "is_killed", False)
-                    or getattr(self.engine, "_kill_switch_active", False)
-                )
-                is_quarantined = (
-                    getattr(self.engine, "is_quarantined", False)
-                    or getattr(self.engine, "_quarantine", False)
-                )
-
-                if is_killed or is_quarantined:
+                # Decisão B7 e H3: Verificação de Kill Switch e Quarentena com fail-closed
+                if self._is_engine_blocked():
                     # Nenhum disparo enquanto bloqueado; purga a fila pendente
                     if not self._queue.empty():
                         while not self._queue.empty():
@@ -395,18 +411,9 @@ class RoutineScheduler:
             raise
 
     async def _execute_supervised(self, routine_id: str) -> None:
-        """Executa uma rotina individual isolando falhas e registrando o desfecho terminal (B6 e B9)."""
-        # Checagem preventiva adicional de segurança imediatamente antes do despacho
-        is_killed = (
-            getattr(self.engine, "is_killed", False)
-            or getattr(self.engine, "_kill_switch_active", False)
-        )
-        is_quarantined = (
-            getattr(self.engine, "is_quarantined", False)
-            or getattr(self.engine, "_quarantine", False)
-        )
-
-        if is_killed or is_quarantined:
+        """Executa uma rotina individual isolando falhas e registrando o desfecho terminal (B6, B9 e H3)."""
+        # Checagem preventiva adicional de segurança imediatamente antes do despacho (H3)
+        if self._is_engine_blocked():
             self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
                 "id": routine_id,
                 "status": "cancelled",

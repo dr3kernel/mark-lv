@@ -695,3 +695,95 @@ def test_no_prohibited_imports_or_eval():
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 assert node.func.id not in ("eval", "exec")
+
+
+# ── Testes de Contrato e Fail-Closed da Etapa 4.3 Fase B (H3, H4) ─────────────
+
+@pytest.mark.asyncio
+async def test_scheduler_fail_closed_on_contract_violation(vtime, audit_collector):
+    """H3 / H4: Scheduler fail-closed se engine não possuir is_killed/is_quarantined ou lançar exceção."""
+    logs, log_fn = audit_collector
+
+    class BrokenEngineMissingProps:
+        def tick(self, now):
+            return ["dummy_routine"]
+
+        async def execute_routine(self, r_id):
+            return {"status": "completed"}
+
+    class BrokenEngineRaisingProps:
+        @property
+        def is_killed(self):
+            raise RuntimeError("Engine prop is_killed crash")
+
+        @property
+        def is_quarantined(self):
+            return False
+
+        def tick(self, now):
+            return ["dummy_routine"]
+
+        async def execute_routine(self, r_id):
+            return {"status": "completed"}
+
+    # 1. Engine sem as propriedades
+    engine_missing = BrokenEngineMissingProps()
+    sched1 = RoutineScheduler(
+        engine=engine_missing,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+    )
+    sched1.enable()
+    await sched1._queue.put("r_missing")
+    sched1.start()
+    await asyncio.sleep(0.02)
+    await sched1.stop()
+
+    # Bloqueou sem disparar e auditou engine_contract_violation
+    assert any("engine_contract_violation" in log for log in logs)
+    assert any("ROUTINE_TERMINAL_OUTCOME" in log and "cancelled" in log for log in logs)
+
+    # 2. Engine que lança exceção nas propriedades
+    logs.clear()
+    engine_raising = BrokenEngineRaisingProps()
+    sched2 = RoutineScheduler(
+        engine=engine_raising,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+    )
+    sched2.enable()
+    await sched2._queue.put("r_raising")
+    sched2.start()
+    await asyncio.sleep(0.02)
+    await sched2.stop()
+
+    assert any("engine_contract_violation" in log for log in logs)
+    assert any("ROUTINE_TERMINAL_OUTCOME" in log and "cancelled" in log for log in logs)
+
+
+def test_contract_scheduler_no_private_engine_access_or_reversal():
+    """H4 / Gate 5: Verifica que o RoutineScheduler não acessa atributos privados do engine nem reverte travas."""
+    scheduler_file = Path("core") / "routine_scheduler.py"
+    assert scheduler_file.exists()
+    content = scheduler_file.read_text(encoding="utf-8")
+
+    tree = ast.parse(content)
+
+    # Varre nós procurando acessos a atributos
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            # Se acessa atributo de self.engine ou engine
+            if isinstance(node.value, ast.Attribute) and node.value.attr == "engine":
+                assert not node.attr.startswith("_"), f"Scheduler acessa atributo privado do engine: {node.attr}"
+                assert node.attr not in ("clear_quarantine", "resume_from_kill_switch", "lift_quarantine_with_approval"), (
+                    f"Scheduler chama método proibido que reverte travas do engine: {node.attr}"
+                )
+            elif isinstance(node.value, ast.Name) and node.value.id == "engine":
+                assert not node.attr.startswith("_"), f"Scheduler acessa atributo privado do engine: {node.attr}"
+                assert node.attr not in ("clear_quarantine", "resume_from_kill_switch", "lift_quarantine_with_approval"), (
+                    f"Scheduler chama método proibido que reverte travas do engine: {node.attr}"
+                )
