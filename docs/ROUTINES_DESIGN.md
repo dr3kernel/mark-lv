@@ -431,6 +431,19 @@ A suíte `tests/test_routine_scheduler.py` será 100% determinística através d
 3. Zero modificações em `core/routine_engine.py`, `main.py` ou qualquer teste pré-existente.
 4. Suíte completa passando integralmente (757 + novos testes unitários aprovados).
 
+### 13.9 Decisões Normativas da Fase B (B1 a B10) e Auditoria Real
+Homologação das decisões operacionais para a implementação isolada do RoutineScheduler:
+- **B1 (Tick Síncrono no Loop):** O scheduler chama `engine.tick(now)` diretamente na thread do loop de eventos (sem `asyncio.to_thread`), pois o engine não é thread-safe; o `os.fsync` do ledger ocorre apenas no disparo efetivo.
+- **B2 (Adiamento por Ocupação e Expiração):** Reutilização estrita da janela de elegibilidade do engine (`core/routine_engine.py:731-737`); expiração rastreada pelo scheduler de 120 s para horários e 300 s para boot com evento auditado `deferred_expired`.
+- **B3 (Boot Condicionado):** Disparo de boot ocorre exclusivamente após a sessão Live estar conectada (`is_session_connected() == True`) e decorrido o atraso de 15 s; em modo offline não dispara e executa uma única vez por inicialização.
+- **B4 (Fila e Concorrência Estrita):** Fila máxima de 5 disparos pendentes (`maxsize=5`); estouro gera descarte auditado com `queue_overflow_drop`; execução sequencial de 1 rotina por vez respeitando o lock do engine.
+- **B5 (Desligado por Padrão):** O scheduler é instanciado desabilitado (`_enabled = False`); `start()` só inicia a execução após chamada explícita de habilitação pelo host (`enable()`).
+- **B6 (Desfecho Terminal Auditado no Ledger):** Como o engine marca `"started"` no `tick()` e não expõe API pública para atualizar o ledger sem sobrescrever o arquivo diretamente, o scheduler não altera o engine e garante que todo ID retornado pelo `tick()` receba exatamente um desfecho terminal registrado em sua auditoria (`executed`, `failed`, `cancelled`, `dropped_overflow`, `deferred_expired`).
+- **B7 (Kill Switch e Quarentena Vigiados):** Leitura de `_kill_switch_active` e `_quarantine` (ou `is_killed`/`is_quarantined`); se ativos, nenhum disparo ocorre; o scheduler nunca reverte quarentena nem kill switch por conta própria.
+- **B8 (Ciclo de Vida Completo e Cancelamento Limpo):** Suporte a `start`, `stop`, `pause`, `resume` e `shutdown`; `shutdown` cancela cooperativamente a rotina em andamento com timeout de 5s sem deixar tasks órfãs, propagando `asyncio.CancelledError`.
+- **B9 (Isolamento de Falhas e Auto-Pausa):** Exceções em tick ou execução são tratadas sem derrubar o loop nem o host; após 5 falhas consecutivas internas do scheduler, ele se auto-pausa e registra auditoria.
+- **B10 (Idempotência e Disparos Perdidos):** Disparos perdidos durante paradas ou suspensões não são retroativos; saltos de relógio civis para frente ou para trás não provocam duplicidades nem laços infinitos.
+
 ---
 
 ## 14. Pré-requisitos antes da integração ao main.py (Checklist de Homologação)
