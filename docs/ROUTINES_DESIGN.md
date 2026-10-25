@@ -331,3 +331,117 @@ Com base na auditoria da Etapa 4.0, ficam homologadas as seguintes decisões dir
 - **D5:** Rotinas de boot aguardam atraso configurável (padrão 15 s) após a sessão Live conectar e nunca iniciam durante fala em curso ou ferramenta em voo.
 - **D6:** Rotinas criadas ou editadas por voz nascem desabilitadas e só ativam após confirmação explícita do usuário.
 - **D7:** Allowlist v1: `get_current_time`, `system_status`, `recall_memory`, `weather_report`, `web_search`, `flight_finder`, `window_manager`, `open_app`, `video_player`, `youtube_video`, `reminder`, `manage_monitor`, `save_memory`. Qualquer outra ferramenta é recusada na validação. `screen_process` e `close_camera` só com `allow_sensitive` e nunca em gatilhos automáticos.
+
+---
+
+## 13. RoutineScheduler (Etapa 4.2 — Fase A: Desenho Arquitetural)
+
+### 13.1 Objetivo e Escopo
+O `RoutineScheduler` é um componente autônomo e isolado encarregado de gerenciar o ciclo de vida temporal da execução periódica de rotinas declarativas, monitorando disparadores de relógio, boot e eventos temporais.
+- **No Escopo da v1:**
+  - Loop assíncrono supervisionado com intervalos configuráveis de verificação (padrão de 1.0 a 5.0 s), sem busy-wait.
+  - Consumo exclusivo da API pública real do `RoutineEngine` (`tick`, `execute_routine`, `stop_all`, `resume_from_kill_switch`, `_kill_switch_active`, `_quarantine`, `notify_boot`).
+  - Totalmente testável de forma determinística via injeção de relógio civil, relógio monotônico e função de sleep virtual (sem `time.sleep` ou esperas reais de parede).
+  - Controle de concorrência estrito (execução estritamente sequencial, 1 rotina por vez, com fila limitada e descarte auditado).
+  - Respeito integral ao estado de quarentena, ao kill switch de emergência e aos predicados de ocupação do host (`speech_in_progress`, `tool_in_flight`, `is_session_connected`).
+- **Fora de Escopo da v1:**
+  - Nenhuma alteração no código do `RoutineEngine` (`core/routine_engine.py`) nem em seus testes unitários (`tests/test_routine_engine.py`).
+  - Nenhuma integração com o arquivo canônico [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py) nesta etapa (agendador permanece isolado).
+  - Nenhum acesso a rede real, microfone real ou Gemini Live em tempo real.
+  - Não executa expressões cron arbitrárias com sintaxe não suportada pelo engine (apenas `boot`, `schedule` diário/dias e `interval`).
+
+### 13.2 Arquivos a Criar na Fase B
+1. `core/routine_scheduler.py`: Implementação da classe `RoutineScheduler`.
+2. `tests/test_routine_scheduler.py`: Suíte de testes unitários determinísticos isolados.
+*Confirmação:* Nenhum arquivo pré-existente será modificado na Fase B além do registro documental correspondente.
+
+### 13.3 Auditoria da API Real do `RoutineEngine` e Mapeamento de Contratos
+Com base na inspeção direta do código em [`core/routine_engine.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/routine_engine.py):
+
+| Método / Propriedade no Código | Assinatura Real | Retorno Real | Exceções Lançadas | Efeitos Colaterais e I/O | Nota de Uso pelo Scheduler |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `tick` | `tick(self, now: Optional[datetime] = None) -> List[str]` | `List[str]` (IDs elegíveis) | Nenhuma (captura e audita erros de parse) | I/O síncrono em disco (`save_ledger` atômico via `os.replace` se houver disparo) | Avalia predicados e elegibilidade; marca status `"started"` no ledger |
+| `execute_routine` | `async execute_routine(self, routine_id: str, dry_run: bool = False) -> Dict[str, Any]` | `Dict[str, Any]` (relatório de execução) | `RoutineQuarantineError` (se em quarentena) | Executa despachos de passos, adquire `_lock`, registra auditoria | Execução assíncrona com timeout por passo |
+| `notify_boot` | `notify_boot(self) -> None` | `None` | Nenhuma | Atualiza `self._boot_time = self.clock()`, grava log de auditoria | Deve ser chamado pelo scheduler ou host quando o arranque ocorre |
+| `stop_all` | `stop_all(self, reason: str = "kill_switch") -> None` | `None` | Nenhuma | Seta `_kill_switch_active = True`, ativa `_current_cancel_event` | Interrompe cooperativamente a rotina ativa e bloqueia novos disparos |
+| `resume_from_kill_switch` | `resume_from_kill_switch(self) -> None` | `None` | Nenhuma | Seta `_kill_switch_active = False` | Reativa o motor para novos disparos |
+| `_kill_switch_active` | Atributo booleano interno (`bool`) | `bool` | Nenhuma | Leitura direta de estado | Consulta rápida sem efeito colateral |
+| `_quarantine` | Atributo booleano interno (`bool`) | `bool` | Nenhuma | Leitura direta de estado | Consulta rápida para bloqueio de agendamento |
+| `clear_quarantine` | `clear_quarantine(self, user_approval=None) -> bool` | `bool` | `RoutineSecurityError` | Altera quarentena e registra auditoria | Exige aprovação explícita |
+| `enable_routine` | `enable_routine(self, routine_id, user_approval=None) -> bool` | `bool` | `RoutineQuarantineError`, `RoutineSecurityError` | Grava rotinas em disco | Exige aprovação explícita |
+| `load_ledger` / `save_ledger` | `load_ledger() -> None`, `save_ledger() -> None` | `None` | Nenhuma (tolerante) | I/O síncrono em disco (`memory/routines_ledger.json`) | Persistência atômica do ledger |
+
+> [!WARNING]
+> **Incompatibilidades de Nomenclatura Identificadas:**
+> 1. `due_routines`: Não existe no engine; o método canônico é `tick(now)`.
+> 2. `trigger_kill_switch` / `reset_kill_switch`: Não existem com esses nomes; os métodos reais são `stop_all(reason)` e `resume_from_kill_switch()`.
+> 3. `is_killed` / `is_quarantined`: Propriedades públicas inexistem; acessam-se `_kill_switch_active` e `_quarantine`.
+> 4. `circuit_breaker` / `get_ledger_history`: Não implementados no motor da v1.
+> O `RoutineScheduler` operará estritamente sobre a API real sem forçar adições ao engine.
+
+### 13.4 Semântica Temporal (Relógio Civil vs. Monotônico)
+1. **Relógio Civil (`clock` / `datetime.now`):**
+   - Utilizado exclusivamente para cálculo e casamento de horários agendados (`schedule` diário e semanal no fuso local UTC-3).
+   - Sujeito a saltos de sincronização NTP e horário de verão. Para evitar duplicidades em retrocessos de relógio, o ledger atua como barreira definitiva de idempotência: a chave de slot incorpora a data e minuto (`YYYY-MM-DD_HH:MM`).
+2. **Relógio Monotônico (`time.monotonic`):**
+   - Utilizado para o cálculo de intervalos de tick (`interval`), timeouts de execução, adiamentos de ocupação e medição do atraso pós-boot (`boot_delay_seconds`).
+   - Imune a alterações ou saltos de relógio de parede e imune a suspensão/hibernação com avanço contínuo.
+3. **Tratamento de Disparos Perdidos (Missed Schedules):**
+   - **Gatilhos Diários/Semanais (`schedule`):** Se a máquina estiver suspensa ou o JARVIS desligado no minuto exato do agendamento (ex: 08:00) e o sistema acordar às 08:15, o agendamento perdido **não é executado retroativamente**, evitando disparos intempestivos ou avalanche de tarefas passadas. O evento de perda é registrado em log de auditoria (`SCHEDULE_MISSED_DURING_DOWNTIME`).
+   - **Gatilho de Boot (`boot`):** Executa uma única vez por ciclo de inicialização estável da aplicação, desde que cumprido o atraso pós-Live (15 s) e a sessão esteja conectada.
+   - **Gatilho de Intervalo (`interval`):** O próximo disparo é reprogramado para `agora + intervalo`, sem compensação de intervalos omitidos.
+
+### 13.5 Concorrência, Ciclo de Vida e Fila de Execução
+1. **Ciclo de Vida do Scheduler:**
+   - `start()`: Inicia a tarefa assíncrona do loop de agendamento em background (desligado por padrão, exige chamada explícita).
+   - `stop()`: Interrompe graciosamente o loop principal; se houver rotina em execução, solicita cancelamento cooperativo e aguarda timeout de segurança (padrão 5.0 s).
+   - `pause()`: Suspende a verificação e o despacho de novos ticks sem cancelar a rotina em andamento.
+   - `resume()`: Restabelece o loop de verificação após pausa.
+   - `shutdown()`: Encerramento final definitivo com cancelamento forçado seguro de todas as corrotinas gerenciadas.
+2. **Fila e Limite de Concorrência:**
+   - **Concorrência = 1:** O agendador garante que no máximo uma única rotina execute concorrentemente (`_running_task is None`).
+   - **Fila de Disparos Elegíveis:** Capacidade limitada a 5 entradas (`asyncio.Queue(maxsize=5)`). Caso uma rotina longa atrase outros agendamentos e a fila atinja a capacidade máxima, os novos disparos são descartados com log de alerta (`QUEUE_OVERFLOW_DROP`), impedindo esgotamento de memória.
+3. **Tratamento de Ocupação e Adiamento:**
+   - O scheduler consulta os predicados `is_speech_in_progress()`, `is_tool_in_flight()` e `is_session_connected()`.
+   - Se o host estiver ocupado no instante de um tick agendado, o disparo é **adiado cooperativamente** por um backoff curto (ex: 5 segundos) antes de descartar, reavaliando a ocupação sem busy-wait.
+
+### 13.6 Isolamento de Falhas e Segurança
+1. **Tolerância a Falhas:** Exceções levantadas durante a execução de uma rotina ou falha de despachante são capturadas pelo bloco de supervisão do scheduler. O loop do scheduler **nunca morre** e o processo host não é derrubado.
+2. **Auditoria Mascarada:** Todo evento registrado pelo scheduler passa pela sanitização rigorosa de `mask_sensitive_data`, garantindo que parâmetros de ferramentas, tokens ou dados pessoais nunca vazem nos logs.
+3. **Respeito ao Kill Switch e Quarentena:** Antes de qualquer invocação a `execute_routine`, o scheduler realiza verificação direta de `_kill_switch_active` e `_quarantine`. Havendo bloqueio ativo, a execução é rejeitada sumariamente.
+
+### 13.7 Plano de Testes Virtuais Determinísticos (Fase B)
+A suíte `tests/test_routine_scheduler.py` será 100% determinística através de injeção de dependências:
+- Relógio civil simulado (`fake_clock`).
+- Relógio monotônico simulado (`fake_monotonic`).
+- Função assíncrona de sleep virtual (`fake_sleep`), que avança o tempo virtual instantaneamente sem bloquear o loop de eventos real.
+- Cenários a cobrir:
+  1. *Ciclo de vida:* start, stop limpo, pause, resume e shutdown.
+  2. *Disparo pontual agendado:* execução correta no minuto exato e bloqueio de disparo duplicado no mesmo minuto via ledger.
+  3. *Horários perdidos:* confirmação de não execução retroativa após salto temporal (suspensão simulada).
+  4. *Adiamento por ocupação:* adiamento de disparo enquanto fala ou ferramenta estiverem ativas, seguido de execução limpa ao liberar.
+  5. *Kill switch ativo:* parada imediata do despacho e bloqueio de novos disparos da fila.
+  6. *Quarentena:* recusa de despacho enquanto o motor estiver em quarentena.
+  7. *Isolamento de exceções:* simulação de crash no despachante sem afetar a continuidade do loop do agendador.
+  8. *Fila cheia:* descarte seguro e auditado ao estourar capacidade máxima.
+
+### 13.8 Critérios de Aceite da Fase B
+1. Implementação estritamente isolada em `core/routine_scheduler.py` e `tests/test_routine_scheduler.py`.
+2. 100% dos testes unitários novos aprovados sem qualquer dependência de rede, tempo de espera real ou áudio.
+3. Zero modificações em `core/routine_engine.py`, `main.py` ou qualquer teste pré-existente.
+4. Suíte completa passando integralmente (757 + novos testes unitários aprovados).
+
+---
+
+## 14. Pré-requisitos antes da integração ao main.py (Checklist de Homologação)
+
+Antes de qualquer integração futura do motor e do agendador ao loop canônico de [`main.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/main.py), os seguintes 8 pré-requisitos técnicos e de segurança devem ser obrigatoriamente cumpridos e validados:
+
+- [ ] **1. Aprovação Estrita para Quarentena e Ativação:** Os métodos `clear_quarantine` e `enable_routine` devem aceitar aprovação exclusivamente via `confirm_gate` real ou callable dinâmico que consulte o operador no instante exato da chamada; booleanos estáticos literais (`user_approval=True`) devem ser terminantemente proibidos e rejeitados no caminho de execução de produção, sendo tolerados unicamente em testes unitários através de flag explícita.
+- [ ] **2. Despacho Vigiado por Portão e Allowlist:** O adaptador que conecta o `tool_dispatcher` do motor às ferramentas reais do JARVIS deve passar todas as chamadas sem exceção pela verificação estrita de `ALLOWLIST_V1` e pelo portão centralizado [`core/confirm.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/confirm.py), sem desvios ou bypasses diretos.
+- [ ] **3. Proteção Contra Adulteração Externa de Arquivos:** Os arquivos `config/routines.json` e `config/routines.json.hash` devem ser explicitamente blindados contra modificação por ferramentas autônomas de manipulação de disco (`actions/file_controller.py`, `actions/dev_agent.py`, `actions/desktop.py` e controle de navegador).
+- [ ] **4. Quarentena de Rotinas Criadas por Voz (D6):** Qualquer ferramenta de voz que cadastre ou altere rotinas deve obrigatoriamente invocar `register_routine(..., created_via_voice=True)`, garantindo que a rotina nasça desabilitada e exija confirmação humana independente posterior no HUD/voz para ativação.
+- [ ] **5. Vinculação do Kill Switch aos Mecanismos de Emergência:** A tecla de atalho de emergência global ([`core/hotkey.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/hotkey.py)) e as intenções semânticas de interrupção por voz ([`core/semantic_intent.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/core/semantic_intent.py)) devem acionar imediatamente `engine.stop_all(reason="emergency_stop")` e `scheduler.pause()`.
+- [ ] **6. Conexão Fiel dos Predicados de Ocupação:** Ligar os callables injetados no motor e agendador aos campos reais de telemetria do host: `is_speech_in_progress` -> `lambda: getattr(self, "_is_speaking", False) or getattr(self, "_streaming_audio", False)`, `is_tool_in_flight` -> `lambda: getattr(self, "_tool_in_flight", False)` e `is_session_connected` -> `lambda: self.session is not None`.
+- [ ] **7. Política Default Off:** O motor e o agendador devem ser inicializados desativados por padrão (`enabled=False`), necessitando de inicialização explícita e supervisionada após a conexão estável da sessão Live.
+- [ ] **8. Teste Real Homologado e Supervisionado:** Execução supervisionada de ponta a ponta em ambiente de teste real (sessão Live ativa, áudio conectado, verificação de não interferência em conversação) antes da liberação de qualquer rotina com disparo automático.
