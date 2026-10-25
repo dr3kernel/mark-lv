@@ -1022,6 +1022,36 @@ class JarvisLive:
         self._turn_t3_first_audio = None
         self._last_speech_time = 0.0
         self._user_speech_active = False
+        self.routine_host = self._init_routine_host()
+
+    def _routine_hook(self, method: str, *a, **k):
+        h = getattr(self, "routine_host", None)
+        if h and hasattr(h, method):
+            try: return getattr(h, method)(*a, **k)
+            except Exception as e: logger.warning(f"Routine host {method} error: {e}")
+
+    def _init_routine_host(self) -> Any:
+        try:
+            if not Path("config/routines_config.json").is_file(): return None
+            from core.routine_host import RoutineHostManager; import core.confirm as confirm
+            return RoutineHostManager.create_from_config(
+                tool_executor=self._execute_routine_tool, confirm_fn=confirm.request,
+                is_speech_in_progress=lambda: getattr(self, "_is_speaking", False) or getattr(self, "_streaming_audio", False),
+                is_tool_in_flight=lambda: getattr(self, "_tool_in_flight", False),
+                is_session_connected=lambda: getattr(self, "session", None) is not None,
+                is_online=lambda: getattr(self, "_is_online", True),
+            )
+        except Exception as e:
+            logger.warning(f"Routine host init failed: {e}")
+            return None
+
+    async def _execute_routine_tool(self, name: str, args: dict) -> Any:
+        if self._action_registry.has(name):
+            return await asyncio.to_thread(self._action_registry.run, name, args, {"player": self.ui, "speak": lambda *a, **k: None})
+        if name == "get_current_time": from core.time_utils import get_current_time_speech; return get_current_time_speech()
+        if name == "system_status": return await asyncio.to_thread(get_system_status)
+        if name == "recall_memory": return search_memory(args.get("query", ""), limit=8)
+        return f"Unknown tool: {name}"
 
     # ── Wake word: state machine ─────────────────────────────────────────────
 
@@ -1372,6 +1402,7 @@ class JarvisLive:
             # Emergency stop: halt everything (speech + all tasks)
             task_manager.stop_all(reason=f"Voz local: '{text}'")
             self.interrupt()
+            self._routine_hook("emergency_stop", reason="voice_stop")
             log_msg = "SYS: Parada geral de emergência por voz."
         elif intent_res.intent_type in (VoiceIntentType.TASK_CANCEL, VoiceIntentType.SPEECH_INTERRUPT):
             # Cancel active task specifically (without cancelling unrelated background tasks)
@@ -1402,6 +1433,7 @@ class JarvisLive:
         print("[JARVIS] 🛑 Emergency stop chord triggered!")
         task_manager.stop_all(reason="Atalho de emergência (Ctrl+Shift+X)")
         self.interrupt()
+        self._routine_hook("emergency_stop", reason="emergency_hotkey_stop")
         try:
             from core.diagnostics import log_diagnostics
             log_diagnostics(reason="emergency_hotkey_stop")
@@ -3432,6 +3464,7 @@ class JarvisLive:
         if self._offline_worker_task is None or self._offline_worker_task.done():
             self._offline_worker_task = asyncio.create_task(self._process_offline_speech_worker())
 
+        self._routine_hook("start")
         session_start_time = None
         while True:
             shutdown_ev = getattr(self, "_shutdown_event", None)
@@ -3501,6 +3534,7 @@ class JarvisLive:
                     self._goaway_received      = False
 
                     print("[JARVIS] Connected.")
+                    self._routine_hook("notify_session_connected")
                     session_start_time = time.monotonic()
                     if "gemini_connected" not in _boot_timeline:
                         _boot_timeline["gemini_connected"] = session_start_time
@@ -3555,6 +3589,7 @@ class JarvisLive:
             finally:
                 self.session = None
                 self.out_queue = None
+                self._routine_hook("notify_session_lost")
                 if len(self._session_log) >= 3:
                     asyncio.create_task(self._save_session_summary())
 
@@ -3734,6 +3769,10 @@ class JarvisLive:
             delay = getattr(self, "_conn_backoff", 2)
             logger.info(f"[JARVIS] Reconnecting in {delay}s...")
             await self._wait_reconnect_delay(delay)
+
+        if getattr(self, "routine_host", None):
+            try: await self.routine_host.shutdown(timeout=5.0)
+            except Exception as e: logger.warning(f"Routine host shutdown error: {e}")
 
 _app_instance_mutex = None
 

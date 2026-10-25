@@ -361,9 +361,9 @@ class RoutineHostManager:
 
     async def resume_after_emergency(
         self,
-        user_approval: Optional[Callable[[], bool] | bool] = None,
+        user_approval: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Retoma operações após emergência mediante aprovação obrigatória do operador."""
+        """Retoma operações após emergência mediante aprovação obrigatória do operador via Callable."""
         if not self._enabled:
             return False
 
