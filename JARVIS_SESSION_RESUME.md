@@ -13,11 +13,12 @@
 ## 1. Ambiente e Base Git
 
 - **Repositório:** `C:\Users\andre\Desktop\Mark-LV-main\Mark-LV-main`
-- **Branch / Base Git:** `main` (após fast-forward dos commits da Etapa 2: `4bb3515`, `8e375bf`, `286f698`)
+- **Branch / Base Git:** `main` (commit atual: `5e506a3`, sincronizado via fast-forward com `fix/goaway-on-canonical`)
+- **Arquivos Não Rastreados Preservados:** `screenshot.png` (mantido intacto no working tree, fora do rastreamento do Git)
 - **Tags de Referência Criadas:**
   - `backup-main-pre-merge` (`bbd168fb2b757b8b33d0390d5e87edf84b9b9c4a`): ponto de restauração de `main` anterior ao merge.
   - `etapa-2-goaway-validada` (`286f6986d3b7495033c202d05e85d6243488c1c4`): commit funcional e de testes homologados com 732 testes aprovados.
-  - `etapa-2-resume`: commit documental atualizando este RESUME.
+  - `etapa-2-resume` (`5e506a3bb9ce1fc5c53f3c8f72a499b104781b00`): primeiro commit documental do RESUME.
 - **Branches de Resguardo Mantidas:**
   - `backup/pre-goaway` (`bbd168f`): preservada intacta.
   - `fix/goaway-reconnect` (`249faa9`): histórico do porte inicial pré-canônico preservado.
@@ -55,19 +56,19 @@
   - Criação da branch `fix/goaway-on-canonical` a partir da base histórica estável.
   - Porte cirúrgico das funcionalidades da Etapa 2: detecção de `go_away` com agendamento de reconexão voluntária, substituição de `except Exception:` por `except*` com desempacotamento de `ExceptionGroup` em `run()`, e preservação da estrutura completa.
 - **Etapa 2.6 — Resolução do Conflito de Backoff e Homologação 100%:**
-  - Ajuste estrito em `JarvisLive._calculate_backoff` respeitando simultaneamente `test_session_utils.py` (cálculo isolado) e `test_connectivity_homologation.py` (instância com estado `_conn_backoff`).
+  - Ajuste estrito em `JarvisLive._calculate_backoff` implementando a regra dependente de `hasattr(self, "_conn_backoff")`: na primeira falha de uma execução sob instância sem o atributo, o backoff dobra a partir de `init_backoff` (4s sob padrão 2s); caso `_conn_backoff <= 0` (após reset), retorna `init_backoff` (2s); em utilitário isolado sem o atributo, retorna `init_backoff` (compatível com `test_session_utils.py` e `test_connectivity_homologation.py`).
   - Resultado: **732 testes aprovados, 0 falhas, 0 erros (100% da suíte)**.
 - **Etapa 2.7 — Teste Operacional Real de GoAway (Sessão de 15m11s):**
   - Execução operacional real em ambiente de produção (16:50:06 às 17:05:17).
-  - Às 17:03:33 (após 13m27s de conexão), recebimento do sinal GoAway com `time_left=50.0s`.
-  - Às 17:03:57, execução graciosa de `request_reconnect(reason="server_goaway")`: encerramento voluntário limpo (`category=voluntary_reconnect`, `close_code=None`), reconexão imediata com `backoff=0s` e `resumed=sim`.
+  - Às 17:03:33, recebimento do sinal GoAway com `time_left=50.0s`: decorridos 13m27s desde o boot da aplicação e ~9m01s de conexão contínua da sessão 2 (iniciada às 16:54:32).
+  - Às 17:03:57, execução graciosa de `request_reconnect(keep_context=True, reason="server GoAway")`: encerramento voluntário limpo (`category=voluntary_reconnect`, `close_code=None`, duração total de 564.53s na sessão 2), reconexão imediata com `backoff=0s` e `resumed=sim`.
   - Zero interrupções perceptíveis e ausência total de `policy_abort`.
-- **Etapa 2.8 — Auditoria Estatística das 61 Quedas 1008 Sem GoAway:**
-  - Investigação de 61 eventos de `policy_abort` históricos nos logs:
+- **Etapa 2.8 — Auditoria das Quedas 1008:**
+  - Investigação de 61 eventos históricos de `policy_abort` nos logs divididos por tipo de mensagem:
     - 0 de 61 ocorreram durante fala (`speech_in_progress=False`) ou durante execução de ferramenta (`tool_in_progress=False`).
-    - 42,6% concentradas em ~153s (timeout de inatividade do gateway quando não há áudio/texto trafegado).
-    - 34,4% concentradas em ~590–610s (limite máximo de 10 minutos de conexão por WebSocket no gateway Google).
-    - Identificação de risco arquitetural latente: envio contínuo de áudio de ruído de fundo durante a execução de ferramentas lentas por falta de gate `_tool_in_flight` em `_listen_audio`.
+    - **(i) Quedas cuja mensagem de erro continha GoAway (28 ocorrências):** 21 na faixa de 580 a 620 s, 5 em <200 s e 2 na faixa de 200 a 400 s (duração mín 153.2s, mediana 590.8s, máx 610.9s). Todas continham no traceback `Connection aborted because the client failed to close the connection after receiving a GoAway signal once the session durat`, sendo tratadas diretamente pela Etapa 2 via reconexão voluntária antecipada.
+    - **(ii) Quedas sem GoAway na mensagem (33 ocorrências):** 23 na faixa <200 s, 6 em 200 a 400 s e 4 em 400 a 580 s (duração mín 151.2s, mediana 153.3s, máx 528.6s). Ocorreram sem aviso de GoAway e sem causa confirmada pelo servidor, sendo recuperadas com reconexão imediata em ~2 s; "timeout de inatividade" e "reciclagem de nós do servidor" permanecem classificados estritamente como HIPÓTESES técnicas a investigar, não como fatos.
+    - **(iii) Quedas sem mensagem localizável:** 0 ocorrências (todas as 61 quedas foram plenamente localizadas e categorizadas no log).
 - **Etapa 2.9 — Merge Fast-Forward para `main`:**
   - Consolidação direta via `git merge --ff-only` de `fix/goaway-on-canonical` em `main`.
   - Suíte completa reexecutada em `main`: **732 passed, 0 failed, 0 errors**.
@@ -103,28 +104,30 @@ Execução completa em `main` via `python -m pytest -q --continue-on-collection-
 
 | Suíte / Domínio | Abrangência | Resultado |
 | :--- | :--- | :--- |
-| **GoAway & Reconexão Supervisionada** | [`tests/test_goaway_reconnect.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_goaway_reconnect.py) | **13 passed** (100%) |
-| **Homologação e Resiliência de Conectividade** | [`tests/test_connectivity_homologation.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_connectivity_homologation.py), [`tests/test_connectivity_resilience.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_connectivity_resilience.py), [`tests/test_connectivity_voice_safety.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_connectivity_voice_safety.py) | **41 passed** (100%) |
+| **GoAway & Reconexão Supervisionada** | [`tests/test_goaway_reconnect.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_goaway_reconnect.py) | **6 passed** (100%) |
+| **Homologação e Resiliência de Conectividade** | [`tests/test_connectivity_homologation.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_connectivity_homologation.py), [`tests/test_connectivity_resilience.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_connectivity_resilience.py), [`tests/test_connectivity_voice_safety.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_connectivity_voice_safety.py) | **51 passed** (100%) |
 | **Interrupção Semântica e Decisão de Voz** | [`tests/test_semantic_interruption.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_semantic_interruption.py) | **60 passed** (100%) |
-| **Worker SAPI5 Persistente e Áudio** | [`tests/test_persistent_sapi5_worker.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_persistent_sapi5_worker.py), [`tests/test_audio_stream_recovery.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_audio_stream_recovery.py), [`tests/test_audio_viseme_sync.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_audio_viseme_sync.py), [`tests/test_viseme_sync_and_interrupt.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_viseme_sync_and_interrupt.py) | **47 passed** (100%) |
+| **Worker SAPI5 Persistente e Áudio** | [`tests/test_persistent_sapi5_worker.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_persistent_sapi5_worker.py), [`tests/test_audio_stream_recovery.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_audio_stream_recovery.py), [`tests/test_audio_viseme_sync.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_audio_viseme_sync.py), [`tests/test_viseme_sync_and_interrupt.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_viseme_sync_and_interrupt.py) | **28 passed** (100%) |
 | **Otimização de Inicialização e VAD** | [`tests/test_startup_optimization_g1_g2.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_startup_optimization_g1_g2.py), [`tests/test_whisper_warmup_telemetry.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_whisper_warmup_telemetry.py), [`tests/test_vad_latency_homologation.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_vad_latency_homologation.py) | **24 passed** (100%) |
-| **Segurança, Memória Atômica e Sandbox** | [`tests/test_crypto_store.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_crypto_store.py), [`tests/test_memory_atomic.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_memory_atomic.py), [`tests/test_forget_gate.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_forget_gate.py), [`tests/test_exec_guard.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_exec_guard.py), [`tests/test_browser_cancel_recovery.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_browser_cancel_recovery.py), [`tests/test_confirm_external.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_confirm_external.py) | **95 passed** (100%) |
-| **Demais Módulos do Repositório (Offline, UI, Dashboard, Actions)** | Restante dos 58 arquivos de testes da suíte | **452 passed** (100%) |
+| **Segurança, Memória Atômica e Sandbox** | [`tests/test_crypto_store.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_crypto_store.py), [`tests/test_memory_atomic.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_memory_atomic.py), [`tests/test_forget_gate.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_forget_gate.py), [`tests/test_exec_guard.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_exec_guard.py), [`tests/test_browser_cancel_recovery.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_browser_cancel_recovery.py), [`tests/test_confirm_external.py`](file:///C:/Users/andre/Desktop/Mark-LV-main/Mark-LV-main/tests/test_confirm_external.py) | **52 passed** (100%) |
+| **Demais Módulos do Repositório (Offline, UI, Dashboard, Actions)** | Restante dos arquivos de teste da suíte | **511 passed** (100%) |
 | **TOTAL GERAL DA SUÍTE** | `pytest -q --continue-on-collection-errors` | **732 passed, 0 failed, 0 errors in 283.27s (100% de aprovação)** |
 
 ---
 
 ## 6. Pendências Técnicas e Próximos Passos (Etapa 3)
 
-Com a estabilização completa da Etapa 2 e a suíte com 100% de aprovação, ficam registradas as seguintes pendências técnicas priorizadas para a Etapa 3:
+Com a estabilização completa da Etapa 2 e a suíte com 100% de aprovação (732 testes aprovados), ficam registradas as seguintes pendências técnicas:
 
-1. **Implementação de Portão de Microfone durante Execução de Ferramentas (`_tool_in_flight` gate em `_listen_audio`):**
-   - Evitar que fragmentos de áudio e ruído ambiente capturados durante chamadas de ferramentas longas continuem sendo transmitidos ao Gemini Live, prevenindo abortos remotos por timeout de contexto ou dessincronização de turnos.
-2. **Monitoramento e Tratamento Específico do Limite de 10 Minutos (~590–610s):**
-   - Investigar se desconexões que ocorrem na faixa de 10 minutos (limite de conexão do gateway Google) podem ser antecipadas por timer proativo mesmo na ausência de sinal explícito de `go_away`, diferenciando-as dos timeouts de inatividade (~150s).
-3. **Ajuste de Timeout e Resiliência em Ferramentas Externas:**
-   - Garantir cancelamento cooperativo com timeouts previsíveis em ferramentas que realizam automação de navegador ou requisições de rede.
-4. **Hardening de Reconexão sob Degradação Severa de Rede:**
-   - Ampliar tolerância a oscilações intermitentes com validação de handshake TLS e supressão de falsos alarmes de conectividade.
-5. **Teste Operacional com Ferramentas de Longa Duração:**
-   - Executar validação física com fluxo complexo de ferramentas ativas sob fala concorrente.
+1. **Gate de Áudio durante Execução de Ferramentas (`_tool_in_flight` gate em `_listen_audio`):**
+   - Interromper a transmissão de frames de áudio enquanto chamadas de ferramentas estiverem pendentes; registrado como risco arquitetural latente, sem evidência de causalidade nas quedas observadas (já que 0 de 61 ocorreram com `tool_in_progress=True`).
+2. **Quedas 1008 sem GoAway (~150 a 300 s):**
+   - Investigar a causa ainda não confirmada (hipótese técnica de timeout por inatividade do servidor quando o canal fica ocioso); avaliar keep-alive/ping proativo somente após teste controlado comparativo (sessão silenciosa de ~15 min versus fala a cada 60 s, comparando as durações observadas).
+3. **Refatoração do Backoff Exponencial:**
+   - Inicializar explicitamente `_conn_backoff` no `__init__` da classe `JarvisLive` e ajustar as suítes de teste de forma harmonizada numa etapa própria.
+4. **Teste Real Prolongado em Regime Físico:**
+   - Realizar sessão operacional estendida com voz humana no microfone, validando em regime contínuo o barge-in acústico/semântico, a reconexão automática sob GoAway em sessões longas e a resposta com ferramentas de longa duração.
+5. **Ajuste de Timeout e Cancelamento Cooperativo em Ferramentas Externas:**
+   - Padronizar cancelamento cooperativo com timeouts previsíveis em ações que executam automação de navegador ou requisições externas.
+6. **Hardening de Reconexão sob Rede Degradada:**
+   - Ampliar tolerância a oscilações intermitentes na camada de transporte com validação de aperto de mão TLS.
