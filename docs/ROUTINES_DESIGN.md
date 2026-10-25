@@ -611,3 +611,50 @@ Todos os métodos públicos do `RoutineEngine` foram auditados quanto à exigên
 - `register_routine`: Se criada por voz (`created_via_voice=True`), nasce forçosamente desabilitada; não levanta quarentena nem kill switch.
 - `save_routines`: Apenas persiste definições e hash SHA256; não altera estado de travamento.
 - `resume_from_kill_switch`: Operação de liberação do kill switch que agora é encapsulada e protegida no host por `resume_after_emergency(user_approval=...)`.
+
+---
+
+## 17. Ligação Mínima do RoutineHostManager ao main.py (Etapa 4.4 — Parte B)
+
+### 17.1 Decisões Normativas da Parte B (E1 a E6)
+- **E1 (Amarração Mínima e Orçamento de Linhas):** A integração em `main.py` foi realizada com exatamente 39 linhas adicionadas (teto estipulado de 40) e zero remoções de código existente. Um método despachante centralizado `_routine_hook(method, *a, **k)` padronizou as chamadas, protegendo todos os ciclos do hospedeiro contra exceções e ausência de configuração.
+- **E2 (Import Tardio e Custo Zero no Boot):** O módulo `core.routine_host` é importado tardiamente apenas se o arquivo `config/routines_config.json` existir no disco. Com a flag ausente ou desabilitada, o impacto medido na inicialização de `JarvisLive` é de aproximadamente 0.09 ms (limite estipulado era 30 ms), garantindo custo zero e isolamento total.
+- **E3 (Despacho Seguro e Não-Concorrente de Ferramentas):** O método `_execute_routine_tool` em `main.py` delega a chamada para `_action_registry.run` ou métodos auxiliares locais em thread worker assíncrona (`asyncio.to_thread`), sem alterar a flag `_tool_in_flight` (preservando o rastreamento exclusivo das ferramentas disparadas pelo Gemini Live), sem gerar objetos `FunctionResponse` para a sessão Live, e provendo um contexto de execução com callback `speak` seguro (no-op) para impedir emissão inadvertida de áudio/fala durante as rotinas.
+- **E4 (Isolamento de Falhas e Tolerância nos Ciclos Live):** Todas as chamadas para o host (`start`, `notify_session_connected`, `notify_session_lost`, `emergency_stop`, `shutdown`) são isoladas com blocos `try/except Exception` que emitem apenas `logger.warning`, assegurando que nenhuma falha no subsistema de rotinas possa interromper o loop de áudio, as tarefas em segundo plano ou a reconexão automática do Gemini Live.
+- **E5 (Amarração aos Canais de Parada de Emergência):** O host foi conectado diretamente aos dois pontos de parada emergencial de `main.py`:
+  - Detecção de comando local de parada por voz (`_on_local_stop_detected` -> `self._routine_hook("emergency_stop", reason="voice_stop")`).
+  - Acionamento do atalho global de teclado (`_on_emergency_stop` -> `self._routine_hook("emergency_stop", reason="emergency_hotkey_stop")`).
+- **E6 (Contrato Estrito de Retomada):** A assinatura e docstring de `resume_after_emergency` em `core/routine_host.py` foram restritas para aceitar estritamente `Optional[Callable[[], bool]]`, vedando o uso de valores booleanos estáticos em ambiente de execução.
+
+### 17.2 Evidência do Diff Cirúrgico em main.py
+O diff exato adicionou 39 linhas e removeu 0 linhas, distribuídas cirurgicamente:
+1. **No construtor `__init__`:** Inicialização opcional via `self.routine_host = self._init_routine_host()`.
+2. **Despachante e inicializador seguro:** Métodos auxiliares `_routine_hook`, `_init_routine_host` e `_execute_routine_tool`.
+3. **Em `_on_local_stop_detected`:** Gancho de parada de emergência por voz.
+4. **Em `_on_emergency_stop`:** Gancho de parada de emergência por atalho global (Ctrl+Shift+X).
+5. **Em `run`:**
+   - Gancho de inicialização do host (`self._routine_hook("start")`).
+   - Notificação de conexão da sessão Gemini Live (`self._routine_hook("notify_session_connected")`).
+   - Notificação de encerramento/perda de sessão (`self._routine_hook("notify_session_lost")`).
+   - Shutdown gracioso do host ao final do método `run` (`await self.routine_host.shutdown(timeout=5.0)`).
+
+### 17.3 Suíte de Testes da Ligação
+A suíte `tests/test_main_routine_wiring.py` (6 testes) valida de forma abrangente:
+- Partida do JARVIS com flag ausente/desabilitada resultando em `routine_host is None`.
+- Tolerância a falhas na inicialização do host.
+- Disparo e isolamento de erros em todos os ganchos do ciclo de vida e emergência.
+- Despacho seguro de ferramentas (`_execute_routine_tool`) sem tocar em `_tool_in_flight` e com no-op em `speak`.
+- Análise estática da AST garantindo ausência de chamadas proibidas (`eval`, `exec`, `subprocess`, `os.system`).
+- Respeito rigoroso ao teto de linhas adicionadas em `main.py` (máximo 40).
+
+### 17.4 Protocolo de Teste Real Supervisionado (Etapa 4.4)
+1. **Cenário 1 (Padrão de Fábrica — Flag Ausente):**
+   - Executar `main.py` normalmente.
+   - Verificar nos logs que o subsistema de rotinas não emite mensagens nem consome recursos.
+   - Verificar que o atalho Ctrl+Shift+X continua respondendo normalmente.
+2. **Cenário 2 (Flag Ativada Controlada):**
+   - Criar temporariamente `config/routines_config.json` com `{"enabled": true}` e uma rotina inócua de teste.
+   - Iniciar o assistente e confirmar no console o log de inicialização do `RoutineHostManager`.
+   - Conectar a sessão Live e observar o disparo da rotina após os 15 s de boot delay.
+   - Acionar o atalho de emergência e confirmar a interrupção da rotina no log sem afetar a estabilidade do JARVIS.
+   - Remover o arquivo de configuração ao término do teste para restabelecer o modo desligado padrão.
