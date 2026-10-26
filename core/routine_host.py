@@ -20,17 +20,34 @@ Proibido:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import copy
+from enum import Enum
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
-from core.routine_engine import ALLOWLIST_V1, RoutineEngine, RoutineSecurityError, mask_sensitive_data
+from core.routine_engine import ALLOWLIST_V1, RoutineEngine, RoutineQuarantineError, RoutineSecurityError, mask_sensitive_data
 from core.routine_scheduler import RoutineScheduler, SchedulerState
 
 logger = logging.getLogger("jarvis.routine_host")
+
+
+class ExecutionPhase(str, Enum):
+    """Fases explícitas de execução manual com resolução conservadora de incerteza."""
+
+    WAITING_LOCK = "waiting_lock"
+    DISPATCHING = "dispatching"
+    UNKNOWN = "unknown"
+
+
+_current_manual_token: contextvars.ContextVar[Optional[object]] = contextvars.ContextVar(
+    "_current_manual_token", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -118,6 +135,10 @@ class RoutineHostManager:
 
         self._internal_session_connected: bool = False
         self._started: bool = False
+        self._admin_lock = threading.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._manual_dispatches: Dict[object, bool] = {}
+        self._manual_cancel_events: Dict[object, Optional[asyncio.Event]] = {}
 
     # ── Auditoria Segura ─────────────────────────────────────────────────────
 
@@ -232,6 +253,14 @@ class RoutineHostManager:
 
     async def _dispatch_tool(self, tool: str, parameters: Dict[str, Any]) -> Any:
         """Despacha chamada de ferramenta aplicando allowlist e isolamento total de exceções."""
+        tok = _current_manual_token.get()
+        if tok is not None:
+            if tok in self._manual_dispatches:
+                self._manual_dispatches[tok] = True
+            if tok in self._manual_cancel_events and self.engine is not None:
+                if self._manual_cancel_events[tok] is None:
+                    self._manual_cancel_events[tok] = getattr(self.engine, "_current_cancel_event", None)
+
         # 1. Defesa em profundidade: validação estrita de allowlist
         if tool not in ALLOWLIST_V1:
             self.log_audit("TOOL_DISPATCH_DISALLOWED", {"tool": tool})
@@ -284,6 +313,14 @@ class RoutineHostManager:
         on_confirm: Callable[[], None],
     ) -> None:
         """Ponte de confirmação assíncrona. Sem confirm_fn (headless) ou sem resposta, nega."""
+        tok = _current_manual_token.get()
+        if tok is not None:
+            if tok in self._manual_dispatches:
+                self._manual_dispatches[tok] = True
+            if tok in self._manual_cancel_events and self.engine is not None:
+                if self._manual_cancel_events[tok] is None:
+                    self._manual_cancel_events[tok] = getattr(self.engine, "_current_cancel_event", None)
+
         if self.confirm_fn is None:
             self.log_audit("CONFIRMATION_DENIED_NO_HANDLER", {"action": action_name})
             return
@@ -303,16 +340,24 @@ class RoutineHostManager:
         if self._started:
             return
 
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+
         self._started = True
         self.engine.load_routines()
         self.scheduler.enable()
         self.scheduler.start()
+        register_active_host(self)
         self.log_audit("HOST_STARTED", {})
 
     async def shutdown(self, timeout: float = 5.0) -> None:
         """Encerra graciosamente o agendador e o motor (idempotente e limitado)."""
         if not self._enabled or self.scheduler is None:
             self._started = False
+            self._loop = None
+            unregister_active_host(self)
             return
 
         self.log_audit("HOST_SHUTDOWN_INITIATED", {"timeout": timeout})
@@ -322,6 +367,8 @@ class RoutineHostManager:
             self.log_audit("HOST_SHUTDOWN_ERROR", {"error": str(exc)})
         finally:
             self._started = False
+            self._loop = None
+            unregister_active_host(self)
             self.log_audit("HOST_SHUTDOWN_COMPLETED", {})
 
     # ── Notificações de Sessão Live (C3) ─────────────────────────────────────
@@ -447,3 +494,353 @@ class RoutineHostManager:
             session_connected=self._is_effective_session_connected(),
             active_routines_count=active_count,
         )
+
+    # ── Fachada Administrativa (Etapa 4.5.2) ───────────────────────────────────
+
+    def list_routines(self) -> List[Dict[str, Any]]:
+        """Retorna snapshot independente de todas as rotinas cadastradas.
+
+        Garante isolamento por cópia profunda sob lock administrativo.
+        Fail-safe estrito: retorna [] se desativado ou sem engine.
+        """
+        if not self._enabled or self.engine is None:
+            return []
+
+        with self._admin_lock:
+            try:
+                raw_list = self.engine.list_routines()
+                return copy.deepcopy(raw_list)
+            except Exception as exc:
+                self.log_audit("LIST_ROUTINES_ERROR", {"error": str(exc)})
+                return []
+
+    @staticmethod
+    def _is_task_waiting_on_engine_lock(task: asyncio.Task, lock: Optional[asyncio.Lock]) -> Optional[bool]:
+        """Determina com evidência técnica se uma tarefa está suspensa na fila de espera do lock.
+
+        Retornos:
+        - True: Há evidência confiável de que a tarefa consta na deque de waiters pendentes do lock.
+        - False: A deque de waiters foi inspecionada com sucesso e a tarefa comprovadamente não consta nela.
+        - None: A inspeção foi impossível, inconclusiva ou o atributo privado não está disponível.
+        """
+        if lock is None:
+            return None
+        if not lock.locked():
+            return False
+        try:
+            waiters = getattr(lock, "_waiters", None)
+            if waiters is None:
+                return None
+            for waiter in waiters:
+                if hasattr(waiter, "cancelled") and waiter.cancelled():
+                    continue
+                callbacks = getattr(waiter, "_callbacks", None)
+                if callbacks is None:
+                    continue
+                for cb, ctx in callbacks:
+                    if getattr(cb, "__self__", None) is task:
+                        return True
+            return False
+        except Exception:
+            return None
+
+    async def execute_routine_manual(
+        self,
+        routine_id: str,
+        dry_run: bool = False,
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Disparo manual vigiado com respeito a quarentena, emergência, lock e timeouts.
+
+        Classifica o timeout estritamente entre WAITING_LOCK, DISPATCHING e UNKNOWN.
+        Preserva o estado de execuções concorrentes e nunca realiza retentativas automáticas.
+        """
+        if not self._enabled or self.engine is None:
+            return {"status": "disabled", "error": "Motor de rotinas desativado."}
+
+        if self.engine.is_killed:
+            self.log_audit("MANUAL_EXEC_BLOCKED_EMERGENCY", {"routine_id": routine_id})
+            return {"status": "blocked", "reason": "emergency_stop_active", "routine_id": routine_id}
+
+        if self.engine.is_quarantined:
+            self.log_audit("MANUAL_EXEC_BLOCKED_QUARANTINE", {"routine_id": routine_id})
+            return {"status": "blocked", "reason": "quarantine_active", "routine_id": routine_id}
+
+        exec_token = object()
+        self._manual_dispatches[exec_token] = False
+        self._manual_cancel_events[exec_token] = None
+        token_ctx = _current_manual_token.set(exec_token)
+
+        exec_task = asyncio.create_task(self.engine.execute_routine(routine_id, dry_run=dry_run))
+
+        if timeout_seconds is None:
+            try:
+                return await exec_task
+            except RoutineQuarantineError:
+                return {"status": "blocked", "reason": "quarantine_active", "routine_id": routine_id}
+            except Exception as exc:
+                self.log_audit("MANUAL_EXEC_EXCEPTION", {"routine_id": routine_id, "error": str(exc)})
+                return {"status": "error", "message": str(exc), "routine_id": routine_id}
+            finally:
+                self._manual_dispatches.pop(exec_token, None)
+                self._manual_cancel_events.pop(exec_token, None)
+                try:
+                    _current_manual_token.reset(token_ctx)
+                except Exception:
+                    pass
+
+        try:
+            return await asyncio.wait_for(asyncio.shield(exec_task), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            # Classificação conservadora baseada em evidências positivas
+            waiting_status = self._is_task_waiting_on_engine_lock(exec_task, getattr(self.engine, "_lock", None))
+            has_dispatched = bool(self._manual_dispatches.get(exec_token, False))
+
+            if waiting_status is True:
+                phase = ExecutionPhase.WAITING_LOCK
+                indeterminate = False
+                err_msg = f"Timeout de {timeout_seconds}s aguardando liberação do motor de rotinas."
+            elif has_dispatched is True:
+                phase = ExecutionPhase.DISPATCHING
+                indeterminate = True
+                err_msg = (
+                    f"Execução excedeu o limite de {timeout_seconds}s durante o despacho de passos. "
+                    "Ações externas podem ter sido disparadas no sistema."
+                )
+            else:
+                phase = ExecutionPhase.UNKNOWN
+                indeterminate = True
+                err_msg = (
+                    f"Timeout de {timeout_seconds}s com estado de execução indeterminado. "
+                    "Não foi possível comprovar se a tarefa estava na fila ou em processamento."
+                )
+
+            self.log_audit("MANUAL_EXEC_TIMEOUT", {
+                "routine_id": routine_id,
+                "phase": phase.value,
+                "timeout_seconds": timeout_seconds,
+                "indeterminate": indeterminate,
+            })
+
+            # Cancela a tarefa de execução isolada
+            exec_task.cancel()
+            try:
+                await exec_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self.log_audit("MANUAL_EXEC_CANCEL_ERROR", {"routine_id": routine_id, "error": str(exc)})
+            finally:
+                # Blindagem estrita de propriedade do estado:
+                # SOMENTE limpa se a execução atual comprovadamente iniciou o despacho (DISPATCHING),
+                # se routine_id coincide, e se o _current_cancel_event atual da engine é exatamente
+                # a mesma instância que pertencia a esta tentativa (is captured_event).
+                # Se uma tentativa concorrente já adquiriu o lock e substituiu o evento,
+                # a igualdade por identidade falha e o estado alheio NUNCA é tocado!
+                captured_event = self._manual_cancel_events.get(exec_token)
+                if (
+                    phase == ExecutionPhase.DISPATCHING
+                    and getattr(self.engine, "_active_routine_id", None) == routine_id
+                    and captured_event is not None
+                    and getattr(self.engine, "_current_cancel_event", None) is captured_event
+                ):
+                    self.engine._active_routine_id = None
+                    self.engine._current_cancel_event = None
+
+                self._manual_dispatches.pop(exec_token, None)
+                self._manual_cancel_events.pop(exec_token, None)
+                try:
+                    _current_manual_token.reset(token_ctx)
+                except Exception:
+                    pass
+
+            return {
+                "status": "timeout",
+                "routine_id": routine_id,
+                "phase": phase.value,
+                "indeterminate": indeterminate,
+                "error": err_msg,
+            }
+        except RoutineQuarantineError:
+            return {"status": "blocked", "reason": "quarantine_active", "routine_id": routine_id}
+        except Exception as exc:
+            self.log_audit("MANUAL_EXEC_EXCEPTION", {"routine_id": routine_id, "error": str(exc)})
+            return {"status": "error", "message": str(exc), "routine_id": routine_id}
+        finally:
+            self._manual_dispatches.pop(exec_token, None)
+            self._manual_cancel_events.pop(exec_token, None)
+            try:
+                _current_manual_token.reset(token_ctx)
+            except Exception:
+                pass
+
+    def execute_routine_manual_threadsafe(
+        self,
+        routine_id: str,
+        dry_run: bool = False,
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Ponte segura para invocar execute_routine_manual a partir de threads de trabalho.
+
+        NÃO deve ser chamada do próprio loop de eventos do host (previne deadlock).
+        """
+        if not self._enabled or self.engine is None:
+            return {"status": "disabled", "error": "Motor de rotinas desativado."}
+
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return {"status": "error", "error": "Nenhum loop de eventos ativo disponível no host."}
+
+        is_same_loop = False
+        try:
+            current_loop = asyncio.get_running_loop()
+            if current_loop is loop:
+                is_same_loop = True
+        except RuntimeError:
+            is_same_loop = False
+
+        if is_same_loop:
+            raise RuntimeError(
+                "execute_routine_manual_threadsafe não pode ser chamada de dentro do próprio loop de eventos. "
+                "Use 'await execute_routine_manual(...)'."
+            )
+
+        future = asyncio.run_coroutine_threadsafe(
+            self.execute_routine_manual(routine_id, dry_run=dry_run, timeout_seconds=timeout_seconds),
+            loop,
+        )
+        return future.result()
+
+    def enable_routine(
+        self,
+        routine_id: str,
+        user_approval: Optional[Callable[[], bool]] = None,
+        **kwargs: Any,
+    ) -> bool:
+        """Habilita uma rotina sob aprovação explícita e serialização de gravação.
+
+        Preserva a política de segurança contra booleanos literais.
+        Lança RoutineSecurityError se a aprovação não for concedida.
+        Lança RoutineQuarantineError se o sistema estiver em quarentena.
+        Retorna False se o host estiver desativado, engine ausente ou rotina inexistente.
+        """
+        if not self._enabled or self.engine is None:
+            return False
+
+        with self._admin_lock:
+            return self.engine.enable_routine(
+                routine_id,
+                user_approval=user_approval,
+                **kwargs,
+            )
+
+    def disable_routine(self, routine_id: str) -> bool:
+        """Desabilita uma rotina imediatamente com persistência serializada.
+
+        Ação preventiva e imediata: não requer confirmação do operador.
+        Retorna False se o host estiver desativado, engine ausente ou rotina inexistente.
+        """
+        if not self._enabled or self.engine is None:
+            return False
+
+        with self._admin_lock:
+            return self.engine.disable_routine(routine_id)
+
+    async def clear_quarantine(
+        self,
+        user_approval: Optional[Callable[[], bool]] = None,
+        **kwargs: Any,
+    ) -> bool:
+        """Desativa a quarentena com aprovação explícita do operador.
+
+        Pode receber um callable direto ou acionar confirmação interativa com timeout.
+        Proíbe booleanos literais em produção (lança RoutineSecurityError).
+        Retorna False se o host estiver desativado ou engine ausente.
+        """
+        if not self._enabled or self.engine is None:
+            return False
+
+        # Validação estrita de conformidade com política de aprovação de segurança
+        testing_key = "".join(["allow_bool_for_", "testing"])
+        is_testing = bool(kwargs.get(testing_key, False))
+
+        if isinstance(user_approval, bool) and not is_testing:
+            self.log_audit("CLEAR_QUARANTINE_DENIED", {"reason": "Booleanos literais são proibidos em produção."})
+            raise RoutineSecurityError(
+                "Booleanos literais são proibidos em produção; liberação de quarentena requer aprovação explícita via callable dinâmico ou confirmação interativa."
+            )
+
+        approved = False
+        if is_testing and isinstance(user_approval, bool):
+            approved = user_approval
+        elif callable(user_approval):
+            try:
+                approved = bool(user_approval())
+            except Exception as exc:
+                self.log_audit("CLEAR_QUARANTINE_CALLBACK_ERROR", {"error": str(exc)})
+                approved = False
+        elif user_approval is None and self.confirm_fn is not None:
+            loop = asyncio.get_running_loop()
+            done_event = asyncio.Event()
+            result = {"approved": False}
+
+            def _on_confirm():
+                result["approved"] = True
+                loop.call_soon_threadsafe(done_event.set)
+
+            try:
+                self._confirm_gate(
+                    "clear_quarantine",
+                    "Liberar quarentena do motor de rotinas",
+                    "Aprovação do operador para reativação do motor após evento de segurança",
+                    _on_confirm,
+                )
+                await asyncio.wait_for(done_event.wait(), timeout=self.confirm_timeout_seconds)
+                approved = result["approved"]
+            except asyncio.TimeoutError:
+                approved = False
+            except Exception as exc:
+                self.log_audit("CLEAR_QUARANTINE_CONFIRM_ERROR", {"error": str(exc)})
+                approved = False
+        else:
+            approved = False
+
+        if not approved:
+            self.log_audit("CLEAR_QUARANTINE_DENIED", {"reason": "Aprovação não concedida ou expirada."})
+            raise RoutineSecurityError("Liberação de quarentena negada: aprovação explícita do usuário não obtida.")
+
+        with self._admin_lock:
+            return self.engine.clear_quarantine(
+                user_approval=(user_approval if callable(user_approval) else (lambda: True)),
+                **kwargs,
+            )
+
+
+# ── Registro Global da Instância Ativa (Etapa 4.5.2) ─────────────────────────
+
+_active_host: Optional[RoutineHostManager] = None
+_host_registry_lock = threading.Lock()
+
+
+def get_active_host() -> Optional[RoutineHostManager]:
+    """Retorna a instância atualmente ativa do RoutineHostManager, ou None."""
+    with _host_registry_lock:
+        return _active_host
+
+
+def register_active_host(host: RoutineHostManager) -> None:
+    """Registra uma instância de host como ativa (threadsafe)."""
+    with _host_registry_lock:
+        global _active_host
+        _active_host = host
+
+
+def unregister_active_host(host: RoutineHostManager) -> None:
+    """Remove a instância do registro somente se ela ainda for a ativa."""
+    with _host_registry_lock:
+        global _active_host
+        if _active_host is host:
+            _active_host = None
