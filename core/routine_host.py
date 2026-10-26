@@ -132,6 +132,7 @@ class RoutineHostManager:
         self.audit_logger = audit_logger or (lambda msg: logger.info(msg))
         self.default_tool_timeout_seconds = default_tool_timeout_seconds
         self.confirm_timeout_seconds = confirm_timeout_seconds
+        self.default_cancel_timeout_seconds = 2.0
 
         self._internal_session_connected: bool = False
         self._started: bool = False
@@ -139,6 +140,7 @@ class RoutineHostManager:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._manual_dispatches: Dict[object, bool] = {}
         self._manual_cancel_events: Dict[object, Optional[asyncio.Event]] = {}
+        self._pending_cancelled_tasks: Set[asyncio.Task] = set()
 
     # ── Auditoria Segura ─────────────────────────────────────────────────────
 
@@ -169,6 +171,7 @@ class RoutineHostManager:
         audit_logger: Optional[Callable[[str], None]] = None,
         default_tool_timeout_seconds: float = 30.0,
         confirm_timeout_seconds: float = 60.0,
+        default_cancel_timeout_seconds: float = 2.0,
     ) -> RoutineHostManager:
         """Cria uma instância do host baseada na flag de configuração.
 
@@ -241,6 +244,7 @@ class RoutineHostManager:
             default_tool_timeout_seconds=default_tool_timeout_seconds,
             confirm_timeout_seconds=confirm_timeout_seconds,
         )
+        host_instance.default_cancel_timeout_seconds = default_cancel_timeout_seconds
         return host_instance
 
     # ── Predicados Internos ──────────────────────────────────────────────────
@@ -362,6 +366,12 @@ class RoutineHostManager:
 
         self.log_audit("HOST_SHUTDOWN_INITIATED", {"timeout": timeout})
         try:
+            alive_tasks = [t for t in self._pending_cancelled_tasks if not t.done()]
+            if alive_tasks:
+                try:
+                    await asyncio.wait(alive_tasks, timeout=min(timeout, 1.0))
+                except Exception:
+                    pass
             await self.scheduler.shutdown()
         except Exception as exc:
             self.log_audit("HOST_SHUTDOWN_ERROR", {"error": str(exc)})
@@ -544,16 +554,43 @@ class RoutineHostManager:
         except Exception:
             return None
 
+    def _supervise_pending_task(self, task: asyncio.Task, routine_id: str) -> None:
+        """Mantém referência forte e registra callback único para tarefa com cancelamento pendente."""
+        if task in self._pending_cancelled_tasks:
+            return
+        self._pending_cancelled_tasks.add(task)
+
+        def _on_late_task_done(t: asyncio.Task) -> None:
+            self._pending_cancelled_tasks.discard(t)
+            try:
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        self.log_audit("MANUAL_EXEC_LATE_EXCEPTION", {
+                            "routine_id": routine_id,
+                            "error": str(exc),
+                        })
+                    else:
+                        self.log_audit("MANUAL_EXEC_LATE_COMPLETED", {"routine_id": routine_id})
+                else:
+                    self.log_audit("MANUAL_EXEC_LATE_CANCELLED", {"routine_id": routine_id})
+            except Exception as e:
+                self.log_audit("MANUAL_EXEC_LATE_OBSERVER_ERROR", {"routine_id": routine_id, "error": str(e)})
+
+        task.add_done_callback(_on_late_task_done)
+
     async def execute_routine_manual(
         self,
         routine_id: str,
         dry_run: bool = False,
         timeout_seconds: Optional[float] = None,
+        cancel_timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Disparo manual vigiado com respeito a quarentena, emergência, lock e timeouts.
 
         Classifica o timeout estritamente entre WAITING_LOCK, DISPATCHING e UNKNOWN.
         Preserva o estado de execuções concorrentes e nunca realiza retentativas automáticas.
+        Aplica espera limitada pós-cancelamento (ACH-02) para prevenir bloqueios indefinidos.
         """
         if not self._enabled or self.engine is None:
             return {"status": "disabled", "error": "Motor de rotinas desativado."}
@@ -565,6 +602,10 @@ class RoutineHostManager:
         if self.engine.is_quarantined:
             self.log_audit("MANUAL_EXEC_BLOCKED_QUARANTINE", {"routine_id": routine_id})
             return {"status": "blocked", "reason": "quarantine_active", "routine_id": routine_id}
+
+        effective_cancel_timeout = float(
+            cancel_timeout_seconds if cancel_timeout_seconds is not None else getattr(self, "default_cancel_timeout_seconds", 2.0)
+        )
 
         exec_token = object()
         self._manual_dispatches[exec_token] = False
@@ -624,22 +665,52 @@ class RoutineHostManager:
 
             # Cancela a tarefa de execução isolada
             exec_task.cancel()
+            cancel_pending = False
+
+            # Espera limitada com prazo máximo (ACH-02)
             try:
-                await exec_task
+                done, pending = await asyncio.wait({exec_task}, timeout=effective_cancel_timeout)
+                if exec_task in pending:
+                    cancel_pending = True
+                    self.log_audit("MANUAL_EXEC_CANCEL_TIMEOUT", {
+                        "routine_id": routine_id,
+                        "phase": phase.value,
+                        "timeout_seconds": timeout_seconds,
+                        "cancel_timeout_seconds": effective_cancel_timeout,
+                        "indeterminate": indeterminate,
+                    })
+                    # Preserva referência forte para supervisão contínua
+                    self._supervise_pending_task(exec_task, routine_id)
+                else:
+                    # Tarefa concluiu o cancelamento dentro da tolerância
+                    try:
+                        if not exec_task.cancelled():
+                            exc = exec_task.exception()
+                            if exc is not None:
+                                self.log_audit("MANUAL_EXEC_CANCEL_ERROR", {"routine_id": routine_id, "error": str(exc)})
+                    except (asyncio.CancelledError, Exception):
+                        pass
             except asyncio.CancelledError:
-                pass
+                # Cancelamento externo recebido durante a tolerância de cancelamento
+                if not exec_task.done():
+                    self._supervise_pending_task(exec_task, routine_id)
+                raise
             except Exception as exc:
                 self.log_audit("MANUAL_EXEC_CANCEL_ERROR", {"routine_id": routine_id, "error": str(exc)})
             finally:
                 # Blindagem estrita de propriedade do estado:
-                # SOMENTE limpa se a execução atual comprovadamente iniciou o despacho (DISPATCHING),
-                # se routine_id coincide, e se o _current_cancel_event atual da engine é exatamente
-                # a mesma instância que pertencia a esta tentativa (is captured_event).
-                # Se uma tentativa concorrente já adquiriu o lock e substituiu o evento,
-                # a igualdade por identidade falha e o estado alheio NUNCA é tocado!
+                # SOMENTE limpa se a execução cancelada comprovadamente já concluiu (exec_task.done()),
+                # se NÃO está pendente (not cancel_pending),
+                # se comprovadamente iniciou despacho (DISPATCHING),
+                # se routine_id coincide e se o cancel_event da engine é o mesmo capturado.
+                # Se a tarefa ainda estiver viva (not exec_task.done()), o host NUNCA toca
+                # no estado da engine, pois a tarefa ainda está em execução segurando recursos!
                 captured_event = self._manual_cancel_events.get(exec_token)
+                is_task_truly_done = exec_task is not None and exec_task.done()
                 if (
-                    phase == ExecutionPhase.DISPATCHING
+                    is_task_truly_done
+                    and not cancel_pending
+                    and phase == ExecutionPhase.DISPATCHING
                     and getattr(self.engine, "_active_routine_id", None) == routine_id
                     and captured_event is not None
                     and getattr(self.engine, "_current_cancel_event", None) is captured_event
@@ -659,6 +730,8 @@ class RoutineHostManager:
                 "routine_id": routine_id,
                 "phase": phase.value,
                 "indeterminate": indeterminate,
+                "cancel_status": "pending" if cancel_pending else "completed",
+                "cancel_pending": cancel_pending,
                 "error": err_msg,
             }
         except RoutineQuarantineError:
@@ -679,6 +752,7 @@ class RoutineHostManager:
         routine_id: str,
         dry_run: bool = False,
         timeout_seconds: Optional[float] = None,
+        cancel_timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Ponte segura para invocar execute_routine_manual a partir de threads de trabalho.
 
@@ -709,7 +783,12 @@ class RoutineHostManager:
             )
 
         future = asyncio.run_coroutine_threadsafe(
-            self.execute_routine_manual(routine_id, dry_run=dry_run, timeout_seconds=timeout_seconds),
+            self.execute_routine_manual(
+                routine_id,
+                dry_run=dry_run,
+                timeout_seconds=timeout_seconds,
+                cancel_timeout_seconds=cancel_timeout_seconds,
+            ),
             loop,
         )
         return future.result()

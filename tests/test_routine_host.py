@@ -1682,3 +1682,386 @@ async def test_ach04_host_tool_failure_aborts_engine_execution(temp_host_env, au
     # Estado limpo
     assert host.engine._active_routine_id is None
     assert host.engine._current_cancel_event is None
+
+
+# ==============================================================================
+# TESTES DE REGRESSÃO ACH-02: ESPERA LIMITADA APÓS CANCELAMENTO (F.2.16)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_ach02_cooperative_cancellation_within_grace_period(temp_host_env, vtime, audit_collector):
+    """ACH-02: Cancelamento cooperativo encerra dentro do grace period sem deixar pendências."""
+    config_p, routines_p, ledger_p = temp_host_env
+    events, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    async def cooperative_tool(tool: str, params: Dict[str, Any]) -> Any:
+        await asyncio.sleep(2.0)
+        return "done"
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=cooperative_tool,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        default_cancel_timeout_seconds=1.0,
+    )
+    host.engine.register_routine({
+        "id": "rot_ach02_coop",
+        "name": "Cooperative Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+
+    res = await host.execute_routine_manual(
+        "rot_ach02_coop",
+        timeout_seconds=0.02,
+        cancel_timeout_seconds=0.5,
+    )
+
+    assert res["status"] == "timeout"
+    assert res["phase"] == "dispatching"
+    assert res["indeterminate"] is True
+    assert res["cancel_status"] == "completed"
+    assert res["cancel_pending"] is False
+    assert len(host._pending_cancelled_tasks) == 0
+    assert host.engine._active_routine_id is None
+    assert host.engine._current_cancel_event is None
+
+
+@pytest.mark.asyncio
+async def test_ach02_uncooperative_task_bounded_wait_and_supervision(temp_host_env, vtime, audit_collector):
+    """ACH-02: Tarefa não cooperativa tem espera delimitada e é supervisionada até término tardio."""
+    config_p, routines_p, ledger_p = temp_host_env
+    events, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    unblock_event = asyncio.Event()
+
+    async def uncooperative_tool(tool: str, params: Dict[str, Any]) -> Any:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+        return "late_done"
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=uncooperative_tool,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        default_cancel_timeout_seconds=0.05,
+    )
+    host.engine.register_routine({
+        "id": "rot_ach02_uncoop",
+        "name": "Uncooperative Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+
+    # Execução manual com timeout de 0.02s e cancel_timeout de 0.05s
+    res = await host.execute_routine_manual(
+        "rot_ach02_uncoop",
+        timeout_seconds=0.02,
+        cancel_timeout_seconds=0.05,
+    )
+
+    # 1. Retorno imediato e não bloqueante
+    assert res["status"] == "timeout"
+    assert res["phase"] == "dispatching"
+    assert res["indeterminate"] is True
+    assert res["cancel_status"] == "pending"
+    assert res["cancel_pending"] is True
+    assert "Execução excedeu o limite" in res["error"]
+
+    # 2. Tarefa retida em supervisão
+    assert len(host._pending_cancelled_tasks) == 1
+    # Estado da engine preservado enquanto a tarefa ainda executa
+    assert host.engine._active_routine_id == "rot_ach02_uncoop"
+
+    # 3. Log de timeout de cancelamento emitido
+    assert any("MANUAL_EXEC_CANCEL_TIMEOUT" in log and "rot_ach02_uncoop" in log for log in events)
+
+    # 4. Libera a tarefa e verifica limpeza tardia
+    unblock_event.set()
+    await asyncio.sleep(0.02)
+    assert len(host._pending_cancelled_tasks) == 0
+
+
+@pytest.mark.asyncio
+async def test_ach02_concurrency_blocked_while_uncooperative_task_active(temp_host_env, vtime, audit_collector):
+    """ACH-02: Nova rotina não colide com tarefa não cooperativa ainda em execução (bloqueio no lock da engine)."""
+    config_p, routines_p, ledger_p = temp_host_env
+    events, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    unblock_event = asyncio.Event()
+
+    async def uncooperative_tool(tool: str, params: Dict[str, Any]) -> Any:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+        return "late_done"
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=uncooperative_tool,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        default_cancel_timeout_seconds=0.05,
+    )
+    host.engine.register_routine({
+        "id": "rot_ach02_hold",
+        "name": "Holding Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+
+    # Dispara a primeira que ficará presa cancelando
+    res1 = await host.execute_routine_manual(
+        "rot_ach02_hold",
+        timeout_seconds=0.02,
+        cancel_timeout_seconds=0.05,
+    )
+    assert res1["cancel_pending"] is True
+    assert len(host._pending_cancelled_tasks) == 1
+
+    # Tenta executar uma segunda rotina enquanto a primeira ainda segura o engine._lock
+    res2 = await host.execute_routine_manual(
+        "rot_ach02_hold",
+        timeout_seconds=0.02,
+    )
+    assert res2["status"] == "timeout"
+    assert res2["phase"] == "waiting_lock"
+    assert res2["indeterminate"] is False
+
+    # Desbloqueia e finaliza a primeira
+    unblock_event.set()
+    await asyncio.sleep(0.02)
+    assert len(host._pending_cancelled_tasks) == 0
+
+
+class LateFailureError(BaseException):
+    """Exceção base para testar término tardio anômalo que ultrapassa Exception."""
+    pass
+
+
+@pytest.mark.asyncio
+async def test_ach02_supervision_observes_late_exception(temp_host_env, vtime, audit_collector):
+    """ACH-02: Exceção tardia em tarefa cancelada é observada sem gerar unhandled task exception."""
+    config_p, routines_p, ledger_p = temp_host_env
+    events, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    unblock_event = asyncio.Event()
+
+    async def failing_late_tool(tool: str, params: Dict[str, Any]) -> Any:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+            raise LateFailureError("Erro tardio simulado na ferramenta")
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=failing_late_tool,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        default_cancel_timeout_seconds=0.05,
+    )
+    host.engine.register_routine({
+        "id": "rot_ach02_late_err",
+        "name": "Late Error Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+
+    res = await host.execute_routine_manual(
+        "rot_ach02_late_err",
+        timeout_seconds=0.02,
+        cancel_timeout_seconds=0.05,
+    )
+    assert res["cancel_pending"] is True
+    assert len(host._pending_cancelled_tasks) == 1
+
+    # Libera a ferramenta que irá disparar LateFailureError tardiamente
+    unblock_event.set()
+    await asyncio.sleep(0.02)
+
+    # Verifica que foi removida da supervisão e logada com segurança
+    assert len(host._pending_cancelled_tasks) == 0
+    assert any("MANUAL_EXEC_LATE_EXCEPTION" in log and "Erro tardio simulado" in log for log in events)
+
+
+@pytest.mark.asyncio
+async def test_ach02_external_cancellation_during_grace_period_supervises_underlying_task(temp_host_env, vtime, audit_collector):
+    """ACH-02 (F.2.18): Cancelamento externo durante a tolerância de cancelamento não perde supervisão."""
+    config_p, routines_p, ledger_p = temp_host_env
+    events, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    tool_started = asyncio.Event()
+    cancel_arrived_at_tool = asyncio.Event()
+    unblock_tool = asyncio.Event()
+
+    async def persistent_tool(tool: str, params: Dict[str, Any]) -> Any:
+        tool_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Notifica que o timeout expirou e o cancelamento do host já chegou na ferramenta
+            cancel_arrived_at_tool.set()
+            # Fica suspenso aguardando desbloqueio
+            await unblock_tool.wait()
+            raise LateFailureError("Falha tardia após cancelamento externo")
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=persistent_tool,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        default_cancel_timeout_seconds=5.0,  # janela ampla de tolerância
+    )
+    host.engine.register_routine({
+        "id": "rot_ach02_ext_cancel",
+        "name": "External Cancel Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+
+    # Dispara a tarefa chamadora administrativa com timeout curto (0.02s)
+    caller_task = asyncio.create_task(
+        host.execute_routine_manual(
+            "rot_ach02_ext_cancel",
+            timeout_seconds=0.02,
+            cancel_timeout_seconds=5.0,
+        )
+    )
+
+    # Aguarda o passo iniciar
+    await tool_started.wait()
+
+    # Aguarda deterministicamente a chegada do cancelamento do host na ferramenta (início da janela de tolerância)
+    await cancel_arrived_at_tool.wait()
+
+    # O chamador externo é cancelado exatamente DURANTE o grace period de 5.0s
+    caller_task.cancel()
+
+    # 1. CancelledError é propagado ao chamador
+    with pytest.raises(asyncio.CancelledError):
+        await caller_task
+
+    # 2. Tarefa subjacente permanece referenciada e supervisionada em _pending_cancelled_tasks
+    assert len(host._pending_cancelled_tasks) == 1
+
+    # 3. Estado do engine NÃO foi limpo artificialmente pelo host (ainda está rodando)
+    assert host.engine._active_routine_id == "rot_ach02_ext_cancel"
+    assert host.engine._lock.locked() is True
+
+    # 4. Nova execução não consegue sobrepor a tarefa ativa (bloqueio no lock)
+    res_overlap = await host.execute_routine_manual("rot_ach02_ext_cancel", timeout_seconds=0.02)
+    assert res_overlap["status"] == "timeout"
+    assert res_overlap["phase"] == "waiting_lock"
+
+    # 5. Permite conclusão tardia da ferramenta
+    unblock_tool.set()
+    await asyncio.sleep(0.02)
+
+    # 6. Tarefa é removida da supervisão e exceção tardia é consumida e auditada
+    assert len(host._pending_cancelled_tasks) == 0
+    assert host.engine._active_routine_id is None
+    assert host.engine._lock.locked() is False
+    assert any("MANUAL_EXEC_LATE_EXCEPTION" in log and "Falha tardia após cancelamento externo" in log for log in events)
+
+
+@pytest.mark.asyncio
+async def test_ach02_shutdown_preserves_supervision_of_pending_tasks(temp_host_env, vtime, audit_collector):
+    """ACH-02 (F.2.18): Shutdown preserva supervisão e referências de tarefas pendentes até conclusão tardia."""
+    config_p, routines_p, ledger_p = temp_host_env
+    events, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    tool_started = asyncio.Event()
+    unblock_tool = asyncio.Event()
+
+    async def slow_uncoop_tool(tool: str, params: Dict[str, Any]) -> Any:
+        tool_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_tool.wait()
+            return "late_shutdown_done"
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=slow_uncoop_tool,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        default_cancel_timeout_seconds=0.03,
+    )
+    host.engine.register_routine({
+        "id": "rot_ach02_shut_pend",
+        "name": "Shutdown Pending Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+    host.start()
+
+    # Executa com timeout que expira e deixa a tarefa pendente
+    res = await host.execute_routine_manual(
+        "rot_ach02_shut_pend",
+        timeout_seconds=0.02,
+        cancel_timeout_seconds=0.03,
+    )
+    assert res["cancel_pending"] is True
+    assert len(host._pending_cancelled_tasks) == 1
+
+    # Executa shutdown com timeout curto: o shutdown NÃO deve bloquear indefinidamente
+    # nem declarar a tarefa concluída enquanto ela estiver ativa
+    await host.shutdown(timeout=0.05)
+
+    # A referência à tarefa e sua supervisão continuam ativas
+    assert len(host._pending_cancelled_tasks) == 1
+    pending_task = next(iter(host._pending_cancelled_tasks))
+    assert pending_task.done() is False
+
+    # Desbloqueia a ferramenta tardiamente
+    unblock_tool.set()
+    await asyncio.sleep(0.02)
+
+    # O callback já anexado trata o término, consome o desfecho e remove do conjunto
+    assert len(host._pending_cancelled_tasks) == 0
+    assert pending_task.done() is True
+    assert any("MANUAL_EXEC_LATE_COMPLETED" in log and "rot_ach02_shut_pend" in log for log in events)
