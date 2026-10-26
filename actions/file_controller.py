@@ -94,6 +94,81 @@ _SAFE_ROOTS: list[Path] = [
     Path.home(),
 ]
 
+
+def _get_base_dir() -> Path:
+    import sys
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent.parent
+
+
+_PROTECTED_ROUTINE_FILES = (
+    Path("config/routines.json"),
+    Path("config/routines.json.sha256"),
+    Path("config/routines_config.json"),
+    Path("memory/routines_ledger.json"),
+)
+
+
+def is_protected_routine_path(target: Path | str, base_dir: Path | None = None) -> bool:
+    """Verifica se um caminho referencia ou é ancestral de um arquivo protegido de rotinas.
+
+    Falha de forma segura: em caso de erro na resolução, retorna True.
+    """
+    if target is None:
+        return False
+    try:
+        if base_dir is None:
+            base_dir = _get_base_dir()
+        base_dir_resolved = base_dir.resolve()
+        base_norm = os.path.normcase(os.path.normpath(str(base_dir_resolved)))
+
+        p = Path(target)
+
+        protected_paths: list[Path] = []
+        protected_normalized: set[str] = set()
+        for rel_p in _PROTECTED_ROUTINE_FILES:
+            abs_p = (base_dir_resolved / rel_p).resolve()
+            protected_paths.append(abs_p)
+            protected_normalized.add(os.path.normcase(os.path.normpath(str(abs_p))))
+
+        candidates: list[Path] = []
+        try:
+            candidates.append(p.resolve())
+        except Exception:
+            pass
+        if not p.is_absolute():
+            try:
+                candidates.append((base_dir_resolved / p).resolve())
+            except Exception:
+                pass
+
+        if not candidates:
+            return True
+
+        home_norm = os.path.normcase(os.path.normpath(str(Path.home().resolve())))
+
+        for cand in candidates:
+            cand_norm = os.path.normcase(os.path.normpath(str(cand)))
+            if cand_norm in protected_normalized:
+                return True
+            for prot in protected_paths:
+                prot_norm = os.path.normcase(os.path.normpath(str(prot)))
+                if cand_norm == prot_norm:
+                    return True
+                try:
+                    if cand_norm not in (base_norm, home_norm):
+                        if prot.is_relative_to(cand):
+                            return True
+                except Exception:
+                    pass
+
+        return False
+    except Exception:
+        # Falha segura: em caso de qualquer exceção na resolução/verificação, bloqueia
+        return True
+
+
 def _is_safe_path(target: Path) -> bool:
     """Is the given path inside _SAFE_ROOTS? If not, reject the operation."""
     try:
@@ -232,6 +307,8 @@ def create_file(path: str, name: str = "", content: str = "") -> str:
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        if is_protected_routine_path(target):
+            return "Access denied: protected routine file"
         target.parent.mkdir(parents=True, exist_ok=True)
         existed = target.exists()
         previous = None
@@ -254,6 +331,8 @@ def create_folder(path: str, name: str = "") -> str:
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        if is_protected_routine_path(target):
+            return "Access denied: protected routine file"
         already = target.exists()
         target.mkdir(parents=True, exist_ok=True)
         # Only offer to undo a folder we actually made. "mkdir -p" on something
@@ -272,6 +351,8 @@ def delete_file(path: str, name: str = "", confirmed_target: str = "") -> str:
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        if is_protected_routine_path(target):
+            return "Access denied: protected routine file"
         if not target.exists():
             return f"Not found: {target.name}"
 
@@ -331,6 +412,10 @@ def move_file(path: str, name: str = "", destination: str = "") -> str:
         if not _is_safe_path(dst):
             return f"Access denied (destination): {dst}"
 
+        target_dst = (dst / src.name) if dst.is_dir() else dst
+        if is_protected_routine_path(src) or is_protected_routine_path(target_dst):
+            return "Access denied: protected routine file"
+
         if dst.is_dir():
             dst = dst / src.name
 
@@ -362,6 +447,10 @@ def copy_file(path: str, name: str = "", destination: str = "") -> str:
             return f"Access denied (source): {src}"
         if not _is_safe_path(dst):
             return f"Access denied (destination): {dst}"
+
+        target_dst = (dst / src.name) if dst.is_dir() else dst
+        if is_protected_routine_path(src) or is_protected_routine_path(target_dst):
+            return "Access denied: protected routine file"
 
         if dst.is_dir():
             dst = dst / src.name
@@ -397,12 +486,18 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
         target   = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        if is_protected_routine_path(target):
+            return "Access denied: protected routine file"
         if not target.exists():
             return f"Not found: {target.name}"
         if not new_name:
             return "No new name provided."
 
         new_path = target.parent / new_name
+        if not _is_safe_path(new_path):
+            return f"Access denied: {new_path}"
+        if is_protected_routine_path(new_path):
+            return "Access denied: protected routine file"
         if new_path.exists():
             return f"A file named '{new_name}' already exists here."
 
@@ -445,6 +540,8 @@ def write_file(path: str, name: str = "", content: str = "",
         target = (base / name) if name else base
         if not _is_safe_path(target):
             return f"Access denied: {target}"
+        if is_protected_routine_path(target):
+            return "Access denied: protected routine file"
         target.parent.mkdir(parents=True, exist_ok=True)
 
         # Snapshot before writing. None means "did not exist", which is a
@@ -586,6 +683,8 @@ def organize_desktop() -> str:
                 continue
             if item.name in {k for k in type_map}:
                 continue
+            if is_protected_routine_path(item):
+                continue
 
             ext        = item.suffix.lower()
             target_dir = desktop / "Others"
@@ -596,6 +695,8 @@ def organize_desktop() -> str:
 
             target_dir.mkdir(exist_ok=True)
             new_path = target_dir / item.name
+            if is_protected_routine_path(new_path):
+                continue
 
             if new_path.exists():
                 skipped.append(item.name)

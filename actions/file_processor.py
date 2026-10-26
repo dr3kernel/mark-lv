@@ -715,6 +715,78 @@ def _process_video(path: Path, action: str, params: dict, speak=None) -> str:
 
     return f"Unknown video action: '{action}'. Try: info, trim, extract_audio, extract_frame, compress, transcribe, convert"
 
+def _validate_archive_safety(archive_path: Path, dest_dir: Path) -> tuple[bool, str]:
+    """Valida exaustivamente os membros de um arquivo compactado antes de qualquer extração."""
+    try:
+        from actions.file_controller import is_protected_routine_path
+
+        if is_protected_routine_path(dest_dir):
+            return False, "Access denied: protected routine file"
+
+        dest_resolved = dest_dir.resolve()
+        name_lower = archive_path.name.lower()
+        ext = archive_path.suffix.lower()
+
+        # 1. Arquivos ZIP
+        if ext == ".zip":
+            import zipfile
+            with zipfile.ZipFile(archive_path) as z:
+                for info in z.infolist():
+                    m_name = info.filename
+                    p_name = Path(m_name)
+                    if p_name.is_absolute() or p_name.drive or m_name.startswith(("/", "\\")):
+                        return False, f"Extraction blocked: absolute member path in archive ('{m_name}')"
+                    target = (dest_resolved / m_name).resolve()
+                    try:
+                        target.relative_to(dest_resolved)
+                    except ValueError:
+                        return False, f"Extraction blocked: path traversal detected ('{m_name}')"
+                    if is_protected_routine_path(target):
+                        return False, "Access denied: protected routine file"
+                    # Verificar symlink Unix em zip se presente
+                    if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                        try:
+                            link_target = z.read(info).decode("utf-8", errors="ignore").strip()
+                            if link_target:
+                                link_resolved = (target.parent / link_target).resolve()
+                                if is_protected_routine_path(link_resolved) or not link_resolved.is_relative_to(dest_resolved):
+                                    return False, "Access denied: protected routine file"
+                        except Exception:
+                            pass
+            return True, ""
+
+        # 2. Arquivos TAR e variantes
+        elif ext in (".tar", ".gz", ".bz2", ".xz") or name_lower.endswith((".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz")):
+            import tarfile
+            with tarfile.open(archive_path) as t:
+                for member in t.getmembers():
+                    m_name = member.name
+                    p_name = Path(m_name)
+                    if p_name.is_absolute() or p_name.drive or m_name.startswith(("/", "\\")):
+                        return False, f"Extraction blocked: absolute member path in archive ('{m_name}')"
+                    target = (dest_resolved / m_name).resolve()
+                    try:
+                        target.relative_to(dest_resolved)
+                    except ValueError:
+                        return False, f"Extraction blocked: path traversal detected ('{m_name}')"
+                    if is_protected_routine_path(target):
+                        return False, "Access denied: protected routine file"
+                    # Verificar symlink e hardlink em tar
+                    if member.issym() or member.islnk():
+                        link_target = str(member.linkname or "").strip()
+                        if link_target:
+                            link_resolved = (target.parent / link_target).resolve()
+                            if is_protected_routine_path(link_resolved) or not link_resolved.is_relative_to(dest_resolved):
+                                return False, "Access denied: protected routine file"
+            return True, ""
+
+        else:
+            return False, f"Extraction blocked: unsupported or unverifiable archive format '{ext}'"
+
+    except Exception as e:
+        return False, f"Archive validation error: {e}"
+
+
 def _process_archive(path: Path, action: str, params: dict, speak=None) -> str:
     action = action or "list"
 
@@ -738,6 +810,9 @@ def _process_archive(path: Path, action: str, params: dict, speak=None) -> str:
 
     if action == "extract":
         dest = Path(params.get("destination", str(path.parent / path.stem)))
+        safe, err = _validate_archive_safety(path, dest)
+        if not safe:
+            return err
         dest.mkdir(parents=True, exist_ok=True)
         try:
             shutil.unpack_archive(path, dest)

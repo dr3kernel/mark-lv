@@ -79,6 +79,9 @@ def _read_file(file_path: str) -> tuple[str, str]:
 
 def _save_file(path: Path, content: str) -> str:
     try:
+        from actions.file_controller import is_protected_routine_path
+        if is_protected_routine_path(path):
+            return "Access denied: protected routine file"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         return f"Saved to: {path}"
@@ -340,6 +343,9 @@ def _write_action(description, language, output_path, player) -> str:
     if player:
         player.write_log("[Code] Writing code...")
     try:
+        from actions.file_controller import is_protected_routine_path
+        if output_path and is_protected_routine_path(output_path):
+            return "Access denied: protected routine file"
         code, path = _write(description, language, output_path, player)
         print(f"[Code] ✅ Written: {path}")
         return f"Code written. Saved to: {path}\n\nPreview:\n{_preview(code)}"
@@ -352,6 +358,10 @@ def _edit_action(file_path, instruction, player) -> str:
         return "Please provide a file path to edit, sir."
     if not instruction:
         return "Please describe what change to make, sir."
+
+    from actions.file_controller import is_protected_routine_path
+    if is_protected_routine_path(file_path):
+        return "Access denied: protected routine file"
 
     content, err = _read_file(file_path)
     if err:
@@ -384,6 +394,10 @@ Updated code:"""
 
 
 def _explain_action(file_path, code, player) -> str:
+    from actions.file_controller import is_protected_routine_path
+    if file_path and is_protected_routine_path(file_path):
+        return "Access denied: protected routine file"
+
     if file_path and not code:
         code, err = _read_file(file_path)
         if err:
@@ -423,6 +437,10 @@ def _run_action(file_path, args, timeout, player) -> str:
 
 
 def _optimize_action(file_path, code, language, output_path, player) -> str:
+
+    from actions.file_controller import is_protected_routine_path
+    if file_path and is_protected_routine_path(file_path):
+        return "Access denied: protected routine file"
 
     if file_path and not code:
         code, err = _read_file(file_path)
