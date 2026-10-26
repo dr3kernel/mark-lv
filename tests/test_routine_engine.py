@@ -951,3 +951,222 @@ def test_contract_allow_bool_for_testing_confined_to_engine():
                                     "Chamada com allow_bool_for_testing=True proibida em código de produção do core/"
                                 )
 
+
+# ── Testes de Invariantes e Propagação de Falhas (Etapa 4.5.2-F.2.11 / ACH-01 e ACH-04) ─────
+
+@pytest.mark.asyncio
+async def test_ach01_external_cancellation_cleans_engine_invariants_and_allows_subsequent_execution(temp_engine_paths):
+    """ACH-01: Cancelamento externo de RoutineEngine.execute_routine propaga CancelledError,
+    limpa _active_routine_id e _current_cancel_event, libera o lock e permite nova execução."""
+    config_p, ledger_p = temp_engine_paths
+    step1_started = asyncio.Event()
+    step1_can_proceed = asyncio.Event()
+
+    async def controlled_dispatcher(tool, params):
+        step1_started.set()
+        await step1_can_proceed.wait()
+        return "step1_ok"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=controlled_dispatcher)
+    engine.register_routine({
+        "id": "rot_cancel_test",
+        "name": "Cancel Test Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}},
+        ],
+    })
+
+    # Inicia a execução em uma tarefa separada
+    exec_task = asyncio.create_task(engine.execute_routine("rot_cancel_test"))
+    await step1_started.wait()
+
+    # Valida estado durante a execução do passo 1
+    assert engine._lock.locked() is True
+    assert engine._active_routine_id == "rot_cancel_test"
+    assert engine._current_cancel_event is not None
+    assert isinstance(engine._current_cancel_event, asyncio.Event)
+
+    # Cancela externamente a tarefa de execução
+    exec_task.cancel()
+
+    # Confirma que CancelledError é propagado sem ser engolido
+    with pytest.raises(asyncio.CancelledError):
+        await exec_task
+
+    # Confirma que os invariantes do engine foram integralmente limpos
+    assert engine._active_routine_id is None
+    assert engine._current_cancel_event is None
+    assert engine._lock.locked() is False
+
+    # Confirma que uma execução subsequente adquire o lock e conclui com sucesso
+    engine.register_routine({
+        "id": "rot_followup",
+        "name": "Followup Routine",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "f1", "tool": "system_status", "parameters": {}}],
+    })
+
+    async def quick_dispatcher(tool, params):
+        return "followup_done"
+
+    engine.tool_dispatcher = quick_dispatcher
+    report = await engine.execute_routine("rot_followup")
+    assert report["status"] == "completed"
+    assert report["steps"][0]["status"] == "success"
+    assert engine._active_routine_id is None
+    assert engine._current_cancel_event is None
+    assert engine._lock.locked() is False
+
+
+@pytest.mark.asyncio
+async def test_ach01_cleanup_does_not_clear_foreign_cancel_event(temp_engine_paths):
+    """ACH-01: A cláusula finally de RoutineEngine.execute_routine não apaga estado se o evento
+    de cancelamento atual pertencer a outra execução ou tiver sido substituído."""
+    config_p, ledger_p = temp_engine_paths
+
+    foreign_event = asyncio.Event()
+
+    async def dispatcher_tamper(tool, params):
+        # Simula anomalia externa onde outro evento é injetado no motor durante a execução
+        engine._current_cancel_event = foreign_event
+        engine._active_routine_id = "other_routine"
+        return "tampered_done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=dispatcher_tamper)
+    engine.register_routine({
+        "id": "rot_tamper",
+        "name": "Tamper Test",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "get_current_time", "parameters": {}}],
+    })
+
+    await engine.execute_routine("rot_tamper")
+    # Como o evento foi substituído e o active_id divergiu, o finally NÃO limpa o estado alheio
+    assert engine._current_cancel_event is foreign_event
+    assert engine._active_routine_id == "other_routine"
+
+
+@pytest.mark.asyncio
+async def test_ach04_dispatcher_failed_dict_aborts_routine(temp_engine_paths):
+    """ACH-04: Retorno {'status': 'failed', 'error': ...} do despachante é reconhecido como falha
+    do passo e aplica a política on_error='abort', não executando passos posteriores."""
+    config_p, ledger_p = temp_engine_paths
+    dispatched_steps = []
+
+    def mock_dispatcher(tool, params):
+        dispatched_steps.append(tool)
+        if tool == "get_current_time":
+            # Retorno estruturado de falha padrão do RoutineHostManager / action failure
+            return {"status": "failed", "tool": tool, "error": "Falha de rede simulada no despachante"}
+        return "unexpected_success"
+
+    audit_events = []
+    engine = RoutineEngine(
+        config_p,
+        ledger_p,
+        tool_dispatcher=mock_dispatcher,
+        audit_logger=lambda ev: audit_events.append(ev),
+    )
+    engine.register_routine({
+        "id": "rot_fail_abort",
+        "name": "Fail Abort Test",
+        "enabled": True,
+        "on_error": "abort",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}},
+        ],
+    })
+
+    report = await engine.execute_routine("rot_fail_abort")
+
+    # Passo 1 deve ser registrado como failed
+    assert report["status"] == "failed"
+    assert len(report["steps"]) == 1
+    assert report["steps"][0]["step_id"] == "s1"
+    assert report["steps"][0]["status"] == "failed"
+    assert "Falha de rede simulada" in report["steps"][0]["error"]
+
+    # Passo 2 NÃO pode ter sido executado
+    assert dispatched_steps == ["get_current_time"]
+
+    # Eventos de auditoria emitidos pelo motor
+    step_error_logs = [e for e in audit_events if "event=STEP_ERROR" in e]
+    abort_logs = [e for e in audit_events if "event=ROUTINE_ABORTED" in e]
+    assert len(step_error_logs) == 1
+    assert len(abort_logs) == 1
+
+
+@pytest.mark.asyncio
+async def test_ach04_dispatcher_failed_dict_with_continue_policy(temp_engine_paths):
+    """ACH-04: Retorno {'status': 'failed'} com on_error='continue' avança para o próximo passo."""
+    config_p, ledger_p = temp_engine_paths
+    dispatched_steps = []
+
+    def mock_dispatcher(tool, params):
+        dispatched_steps.append(tool)
+        if tool == "get_current_time":
+            return {"status": "failed", "tool": tool, "error": "Aviso não fatal"}
+        return "step2_success_payload"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=mock_dispatcher)
+    engine.register_routine({
+        "id": "rot_fail_continue",
+        "name": "Fail Continue Test",
+        "enabled": True,
+        "on_error": "abort",  # Default da rotina é abort, mas o passo 1 sobrescreve com continue
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "get_current_time", "parameters": {}, "on_error": "continue"},
+            {"step_id": "s2", "tool": "system_status", "parameters": {}},
+        ],
+    })
+
+    report = await engine.execute_routine("rot_fail_continue")
+
+    # Rotina conclui porque s1 falhou mas continuou, e s2 teve sucesso
+    assert report["status"] == "completed"
+    assert len(report["steps"]) == 2
+    assert report["steps"][0]["status"] == "failed"
+    assert "Aviso não fatal" in report["steps"][0]["error"]
+    assert report["steps"][1]["status"] == "success"
+    assert "step2_success_payload" in report["steps"][1]["output"]
+    assert dispatched_steps == ["get_current_time", "system_status"]
+
+
+@pytest.mark.asyncio
+async def test_ach04_business_dict_output_preserved_as_success(temp_engine_paths):
+    """ACH-04: Dicionários normais de resultado que não representem falha operacional
+    não são classificados incorretamente como erro."""
+    config_p, ledger_p = temp_engine_paths
+
+    def mock_dispatcher(tool, params):
+        # Dicionário de negócio legítimo
+        return {
+            "status": "operational",
+            "cpu_percent": 12.5,
+            "memory_available_mb": 8192,
+            "details": "All subsystems healthy, 0 failed processes",
+        }
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=mock_dispatcher)
+    engine.register_routine({
+        "id": "rot_business_dict",
+        "name": "Business Dict Test",
+        "enabled": True,
+        "trigger": {"type": "manual"},
+        "steps": [{"step_id": "s1", "tool": "system_status", "parameters": {}}],
+    })
+
+    report = await engine.execute_routine("rot_business_dict")
+    assert report["status"] == "completed"
+    assert report["steps"][0]["status"] == "success"
+    assert "operational" in report["steps"][0]["output"]
+    assert "cpu_percent" in report["steps"][0]["output"]
+

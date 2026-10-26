@@ -1625,3 +1625,60 @@ async def test_admin_api_external_cancel_then_subsequent_execution_clean(temp_ho
     # Nova tentativa independente subsequente funciona perfeitamente
     res_second = await host.execute_routine_manual("rot_ext", timeout_seconds=5.0)
     assert res_second["status"] == "completed"
+
+
+# ── Teste de Propagação Host-Engine e Política on_error (Etapa 4.5.2-F.2.11 / ACH-04) ────
+
+@pytest.mark.asyncio
+async def test_ach04_host_tool_failure_aborts_engine_execution(temp_host_env, audit_collector):
+    """ACH-04 (Integração Host-Engine): Quando o executor do host falha (retornando dict com status='failed'
+    via _dispatch_tool), o RoutineEngine reconhece a falha operacional e aborta a execução do passo posterior
+    sob on_error='abort'."""
+    config_p, routines_p, ledger_p = temp_host_env
+    logs, log_fn = audit_collector
+    config_p.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+
+    executed_tools = []
+
+    async def mock_executor(tool: str, params: Dict[str, Any]) -> Any:
+        executed_tools.append(tool)
+        if tool == "web_search":
+            raise RuntimeError("Falha de conexão com a API de busca")
+        return "ok"
+
+    host = RoutineHostManager.create_from_config(
+        config_path=config_p,
+        routines_path=routines_p,
+        ledger_path=ledger_p,
+        tool_executor=mock_executor,
+        audit_logger=log_fn,
+    )
+
+    host.engine.register_routine({
+        "id": "rot_host_abort",
+        "name": "Host Abort Routine",
+        "enabled": True,
+        "on_error": "abort",
+        "trigger": {"type": "manual"},
+        "steps": [
+            {"step_id": "s1", "tool": "web_search", "parameters": {"query": "teste"}},
+            {"step_id": "s2", "tool": "get_current_time", "parameters": {}},
+        ],
+    })
+
+    report = await host.execute_routine_manual("rot_host_abort")
+
+    # A execução manual deve reportar falha
+    assert report["status"] == "failed"
+    assert len(report["steps"]) == 1
+    assert report["steps"][0]["step_id"] == "s1"
+    assert report["steps"][0]["status"] == "failed"
+    assert "Falha de conexão" in report["steps"][0]["error"]
+
+    # Passo s2 nunca foi executado
+    assert "get_current_time" not in executed_tools
+    assert executed_tools == ["web_search"]
+
+    # Estado limpo
+    assert host.engine._active_routine_id is None
+    assert host.engine._current_cancel_event is None

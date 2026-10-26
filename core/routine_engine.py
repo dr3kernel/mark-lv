@@ -712,47 +712,53 @@ class RoutineEngine:
             return {"status": "not_found", "id": routine_id}
 
         async with self._lock:
+            local_cancel_event = asyncio.Event()
             self._active_routine_id = routine_id
-            self._current_cancel_event = asyncio.Event()
+            self._current_cancel_event = local_cancel_event
             self.log_audit("ROUTINE_START", {"id": routine_id, "dry_run": dry_run})
 
-            step_results = []
-            overall_status = "completed"
+            try:
+                step_results = []
+                overall_status = "completed"
 
-            for step in routine.steps:
-                if self._kill_switch_active or self._current_cancel_event.is_set():
-                    overall_status = "cancelled"
-                    self.log_audit("STEP_CANCELLED_KILL_SWITCH", {"step_id": step.step_id})
-                    break
-
-                step_res = await self._execute_step(routine, step, dry_run=dry_run)
-                step_results.append(step_res)
-
-                if step_res["status"] == "failed":
-                    effective_step_on_error = step.on_error if step.on_error is not None else routine.on_error
-                    if effective_step_on_error == "abort":
-                        overall_status = "failed"
-                        self.log_audit("ROUTINE_ABORTED", {"failed_step": step.step_id})
+                for step in routine.steps:
+                    if self._kill_switch_active or self._current_cancel_event.is_set():
+                        overall_status = "cancelled"
+                        self.log_audit("STEP_CANCELLED_KILL_SWITCH", {"step_id": step.step_id})
                         break
-                    else:
-                        self.log_audit("ROUTINE_CONTINUED_ON_ERROR", {"failed_step": step.step_id})
 
-                elif step_res["status"] == "cancelled":
-                    overall_status = "cancelled"
-                    break
+                    step_res = await self._execute_step(routine, step, dry_run=dry_run)
+                    step_results.append(step_res)
 
-            self._active_routine_id = None
-            self._current_cancel_event = None
+                    if step_res["status"] == "failed":
+                        effective_step_on_error = step.on_error if step.on_error is not None else routine.on_error
+                        if effective_step_on_error == "abort":
+                            overall_status = "failed"
+                            self.log_audit("ROUTINE_ABORTED", {"failed_step": step.step_id})
+                            break
+                        else:
+                            self.log_audit("ROUTINE_CONTINUED_ON_ERROR", {"failed_step": step.step_id})
 
-            report = {
-                "id": routine_id,
-                "status": overall_status,
-                "dry_run": dry_run,
-                "steps": step_results,
-                "timestamp": self.clock().isoformat(),
-            }
-            self.log_audit("ROUTINE_END", report)
-            return report
+                    elif step_res["status"] == "cancelled":
+                        overall_status = "cancelled"
+                        break
+
+                report = {
+                    "id": routine_id,
+                    "status": overall_status,
+                    "dry_run": dry_run,
+                    "steps": step_results,
+                    "timestamp": self.clock().isoformat(),
+                }
+                self.log_audit("ROUTINE_END", report)
+                return report
+            finally:
+                if (
+                    self._active_routine_id == routine_id
+                    and (self._current_cancel_event is local_cancel_event or self._current_cancel_event is None)
+                ):
+                    self._active_routine_id = None
+                    self._current_cancel_event = None
 
     async def _execute_step(self, routine: RoutineDefinition, step: RoutineStep, dry_run: bool) -> Dict[str, Any]:
         """Executa um passo individual com timeout, confirmação e dry-run."""
@@ -788,6 +794,18 @@ class RoutineEngine:
             # Despacho real assíncrono com timeout determinístico
             dispatch_coro = self._invoke_dispatcher(step.tool, step.parameters)
             output = await asyncio.wait_for(dispatch_coro, timeout=step.timeout_s)
+
+            # ACH-04: Reconhecimento explícito de falha operacional retornada pelo dispatcher
+            if isinstance(output, dict) and output.get("status") == "failed":
+                err_msg = output.get("error", "Falha operacional reportada pelo despachante de ferramentas.")
+                self.log_audit("STEP_ERROR", {"step_id": step.step_id, "error": str(err_msg)})
+                return {
+                    "step_id": step.step_id,
+                    "tool": step.tool,
+                    "status": "failed",
+                    "error": str(err_msg),
+                }
+
             return {
                 "step_id": step.step_id,
                 "tool": step.tool,
