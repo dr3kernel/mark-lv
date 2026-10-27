@@ -1072,3 +1072,488 @@ async def test_ach05_serialization_pending_task_blocks_next_dispatch(temp_engine
     assert scheduler._queue.qsize() == 0
 
     await scheduler.shutdown()
+
+
+# ==============================================================================
+# TESTES DE REGRESSÃO ACH-05-B: TIMEOUT GLOBAL DE ROTINAS AGENDADAS (F.2.30)
+# ==============================================================================
+
+
+def test_ach05b_config_validation(temp_engine_paths):
+    """ACH-05-B: Validação estrita do parâmetro routine_timeout_seconds."""
+    config_p, ledger_p = temp_engine_paths
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=lambda t, p: "ok")
+
+    # 1. Padrão None
+    sched_default = RoutineScheduler(engine=engine)
+    assert sched_default.routine_timeout_seconds is None
+
+    # 2. None explícito
+    sched_none = RoutineScheduler(engine=engine, routine_timeout_seconds=None)
+    assert sched_none.routine_timeout_seconds is None
+
+    # 3. Valores válidos
+    sched_float = RoutineScheduler(engine=engine, routine_timeout_seconds=30.0)
+    assert sched_float.routine_timeout_seconds == 30.0
+
+    sched_int = RoutineScheduler(engine=engine, routine_timeout_seconds=15)
+    assert sched_int.routine_timeout_seconds == 15.0
+
+    # 4. Valores inválidos rejeitados com ValueError
+    invalid_values = [
+        True,
+        False,
+        "30",
+        "invalid",
+        0,
+        0.0,
+        -1,
+        -10.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        [],
+        {},
+    ]
+    for val in invalid_values:
+        with pytest.raises(ValueError):
+            RoutineScheduler(engine=engine, routine_timeout_seconds=val)
+
+
+@pytest.mark.asyncio
+async def test_ach05b_routine_completes_within_timeout(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Rotina que conclui dentro do timeout não sofre cancelamento e emite status executed."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    async def fast_dispatcher(tool, params):
+        return "fast_result"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=fast_dispatcher)
+    engine.register_routine(_make_routine("fast_routine"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=0.1,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("fast_routine")
+
+    scheduler.start()
+    await asyncio.sleep(0.03)
+
+    assert not any("SCHEDULER_ROUTINE_TIMEOUT" in log for log in logs)
+    assert any("ROUTINE_TERMINAL_OUTCOME" in log and '"status": "executed"' in log for log in logs)
+    assert scheduler._consecutive_failures == 0
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_routine_cooperative_timeout(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Rotina cooperativa que excede o timeout global é cancelada e logada com status failed."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+
+    async def cooperative_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "cooperative_cancelled"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=cooperative_dispatcher)
+    engine.register_routine(_make_routine("coop_routine"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("coop_routine")
+
+    scheduler.start()
+    await task_started.wait()
+
+    # Aguarda o timeout disparar e o cancelamento concluir cooperativamente
+    await asyncio.sleep(0.08)
+
+    assert any("SCHEDULER_ROUTINE_TIMEOUT" in log and "coop_routine" in log for log in logs)
+    assert any("ROUTINE_TERMINAL_OUTCOME" in log and '"event": "routine_execution_timeout"' in log for log in logs)
+    assert scheduler._consecutive_failures == 1
+    assert len(scheduler._pending_cancelled_tasks) == 0
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_routine_uncooperative_timeout_supervision(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Rotina não cooperativa que excede o timeout é transferida para supervisão contínua."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+    unblock_event = asyncio.Event()
+
+    async def uncooperative_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+            return "late_done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=uncooperative_dispatcher)
+    engine.register_routine(_make_routine("uncoop_timeout_rot"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("uncoop_timeout_rot")
+
+    scheduler.start()
+    await task_started.wait()
+
+    # Aguarda a expiração do timeout e da tolerância de cancelamento (0.03 + 0.03)
+    await asyncio.sleep(0.09)
+
+    # Tarefa deve estar em supervisão contínua
+    assert any("SCHEDULER_ROUTINE_TIMEOUT" in log for log in logs)
+    assert any("routine_execution_timeout" in log for log in logs)
+    assert scheduler._consecutive_failures == 1
+    assert len(scheduler._pending_cancelled_tasks) == 1
+    assert scheduler._has_active_tasks() is True
+
+    # Desbloqueia e verifica a conclusão tardia auditada
+    unblock_event.set()
+    await asyncio.sleep(0.03)
+    assert len(scheduler._pending_cancelled_tasks) == 0
+    assert any("SCHEDULER_LATE_COMPLETED" in log for log in logs)
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_uncooperative_task_blocks_next_dispatch(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Tarefa retida em supervisão após timeout impede despacho de rotina seguinte na fila."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    r1_started = asyncio.Event()
+    unblock_r1 = asyncio.Event()
+    r2_executed = False
+
+    async def blocking_dispatcher(tool, params):
+        nonlocal r2_executed
+        if not r1_started.is_set():
+            r1_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await unblock_r1.wait()
+                return "r1_late"
+        else:
+            r2_executed = True
+            return "r2_done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=blocking_dispatcher)
+    engine.register_routine(_make_routine("rot_timeout"))
+    engine.register_routine(_make_routine("rot_next"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+        check_interval_seconds=0.01,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("rot_timeout")
+    await scheduler._queue.put("rot_next")
+
+    scheduler.start()
+    await r1_started.wait()
+
+    # Aguarda o timeout da rotina 1 e o cancel timeout (0.03s + 0.03s)
+    await asyncio.sleep(0.09)
+    assert len(scheduler._pending_cancelled_tasks) == 1
+
+    # Enquanto r1 está atrasada em supervisão, r2 NÃO pode ser despachada
+    assert r2_executed is False
+    assert scheduler._queue.qsize() == 1
+
+    # Desbloqueia r1
+    unblock_r1.set()
+    await asyncio.sleep(0.05)
+
+    # Com r1 concluída, r2 agora deve ser despachada e concluída
+    assert len(scheduler._pending_cancelled_tasks) == 0
+    assert r2_executed is True
+    assert scheduler._queue.qsize() == 0
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_consecutive_timeouts_trigger_auto_pause(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Múltiplos timeouts consecutivos incrementam falhas e acionam auto-pausa."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    async def hanging_dispatcher(tool, params):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "cancelled"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=hanging_dispatcher)
+    engine.register_routine(_make_routine("hang_r1"))
+    engine.register_routine(_make_routine("hang_r2"))
+    engine.register_routine(_make_routine("hang_r3"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=0.02,
+        cancel_timeout_seconds=0.01,
+        check_interval_seconds=0.01,
+        consecutive_failure_threshold=3,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("hang_r1")
+    await scheduler._queue.put("hang_r2")
+    await scheduler._queue.put("hang_r3")
+
+    scheduler.start()
+
+    # Aguarda tempo suficiente para as 3 rotinas expirarem consecutivamente (3 * ~0.04s)
+    await asyncio.sleep(0.20)
+
+    # Deve atingir o limiar e auto-pausar
+    assert scheduler.state == SchedulerState.PAUSED
+    assert scheduler._consecutive_failures == 3
+    assert any("SCHEDULER_AUTO_PAUSED_CONSECUTIVE_FAILURES" in log for log in logs)
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_stop_and_shutdown_during_routine_timeout(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Cancelamento externo por stop()/shutdown() durante execução com timeout emite routine_task_cancelled."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+
+    async def waiting_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return "stopped"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=waiting_dispatcher)
+    engine.register_routine(_make_routine("rot_external_cancel"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=5.0,  # Timeout longo para garantir que não expire
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("rot_external_cancel")
+
+    scheduler.start()
+    await task_started.wait()
+
+    # Interrompe externamente via stop() antes do timeout
+    await scheduler.stop()
+
+    # Não deve emitir SCHEDULER_ROUTINE_TIMEOUT
+    assert not any("SCHEDULER_ROUTINE_TIMEOUT" in log for log in logs)
+    # Deve emitir ROUTINE_TERMINAL_OUTCOME como routine_task_cancelled
+    assert any("routine_task_cancelled" in log for log in logs)
+    assert scheduler.state == SchedulerState.STOPPED
+    assert scheduler._consecutive_failures == 0
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_routine_completes_at_timeout_boundary(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-B: Condição de corrida na borda: rotina que conclui no momento do timeout tem resultado aceito."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    boundary_event = asyncio.Event()
+
+    async def boundary_dispatcher(tool, params):
+        await boundary_event.wait()
+        return "boundary_ok"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=boundary_dispatcher)
+    engine.register_routine(_make_routine("boundary_rot"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("boundary_rot")
+
+    scheduler.start()
+    # Libera imediatamente na janela do timeout
+    boundary_event.set()
+    await asyncio.sleep(0.05)
+
+    assert not any("SCHEDULER_ROUTINE_TIMEOUT" in log for log in logs)
+    assert any("ROUTINE_TERMINAL_OUTCOME" in log and '"status": "executed"' in log for log in logs)
+    assert scheduler._consecutive_failures == 0
+
+    await scheduler.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ach05b_manual_execution_not_affected_by_scheduler_timeout(temp_engine_paths):
+    """ACH-05-B: Execução direta no engine/host não é delimitada pelo timeout do scheduler."""
+    config_p, ledger_p = temp_engine_paths
+
+    async def slow_manual_dispatcher(tool, params):
+        await asyncio.sleep(0.05)
+        return "manual_ok"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=slow_manual_dispatcher)
+    engine.register_routine(_make_routine("manual_rot"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        routine_timeout_seconds=0.01,  # Timeout curto no scheduler
+    )
+    # A execução direta no engine não passa pelo scheduler e não sofre timeout do scheduler
+    rep = await engine.execute_routine("manual_rot")
+    assert rep["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_ach05b_shutdown_during_routine_execution_with_global_timeout(
+    temp_engine_paths, vtime, audit_collector
+):
+    """ACH-05-B / M-01: shutdown() concorrente durante execução de rotina com timeout global.
+
+    Verifica que:
+    1. O encerramento externo via shutdown() cancela a rotina em execução sem classificar
+       o cancelamento como timeout (sem SCHEDULER_ROUTINE_TIMEOUT nem routine_execution_timeout).
+    2. O motor tem stop_all acionado (is_killed == True).
+    3. O estado final é SHUTDOWN e _running_task é limpo para None.
+    4. Tarefas canceladas são supervisionadas sem orfandade (pending_cancelled_tasks esvaziado).
+    5. Não há resultados terminais duplicados para o mesmo desfecho (cada evento terminal é único).
+    6. Primitivas de controle assíncrono são liberadas em bloco try/finally defensivo.
+    """
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+    unblock_task = asyncio.Event()
+
+    async def controlled_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await unblock_task.wait()
+            return "controlled_done"
+        except asyncio.CancelledError:
+            raise
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=controlled_dispatcher)
+    engine.register_routine(_make_routine("rot_concurrent_shutdown"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        routine_timeout_seconds=5.0,  # Timeout global longo para assegurar que não expire
+        shutdown_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("rot_concurrent_shutdown")
+
+    try:
+        scheduler.start()
+        # Aguarda a rotina efetivamente iniciar
+        await task_started.wait()
+
+        # Invoca shutdown() concorrentemente enquanto a rotina está em execução com timeout ativo
+        await scheduler.shutdown()
+
+        # 1. Contrato de encerramento do scheduler e do engine
+        assert scheduler.state == SchedulerState.SHUTDOWN
+        assert scheduler._running_task is None
+        assert engine.is_killed is True
+
+        # 2. Cancelamento externo NÃO é classificado como routine_execution_timeout
+        assert not any("SCHEDULER_ROUTINE_TIMEOUT" in log for log in logs)
+        assert not any("routine_execution_timeout" in log for log in logs)
+
+        # 3. Cancelamento externo registrado adequadamente como routine_task_cancelled
+        cancelled_outcomes = [
+            log for log in logs
+            if "ROUTINE_TERMINAL_OUTCOME" in log and "routine_task_cancelled" in log
+        ]
+        assert len(cancelled_outcomes) == 1
+
+        # 4. Ausência de desfechos terminais duplicados para o mesmo evento/motivo
+        terminal_logs = [log for log in logs if "ROUTINE_TERMINAL_OUTCOME" in log]
+        reasons_and_events = []
+        for log_line in terminal_logs:
+            parsed = json.loads(log_line.split("| ", 1)[1])
+            key = parsed.get("reason") or parsed.get("event")
+            assert key not in reasons_and_events, f"Desfecho terminal duplicado detectado: {key}"
+            reasons_and_events.append(key)
+
+        # 5. Supervisão completa e nenhuma tarefa órfã
+        assert len(scheduler._pending_cancelled_tasks) == 0
+        assert scheduler._has_active_tasks() is False
+        assert scheduler._consecutive_failures == 0
+        assert any("SCHEDULER_SHUTDOWN_START" in log for log in logs)
+        assert any("SCHEDULER_SHUTDOWN_COMPLETE" in log for log in logs)
+
+    finally:
+        # Liberação defensiva para garantir que nenhuma corotina fique pendente se uma asserção falhar
+        unblock_task.set()
+        if scheduler.state != SchedulerState.SHUTDOWN:
+            await scheduler.shutdown()

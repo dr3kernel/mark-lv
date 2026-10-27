@@ -22,6 +22,7 @@ from datetime import datetime
 from enum import Enum
 import json
 import logging
+import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -52,6 +53,7 @@ class RoutineScheduler:
         consecutive_failure_threshold: int = 5,
         shutdown_timeout_seconds: float = 5.0,
         cancel_timeout_seconds: float = 2.0,
+        routine_timeout_seconds: Optional[float] = None,
         deferral_expiration_seconds: float = 120.0,
         boot_deferral_expiration_seconds: float = 300.0,
     ):
@@ -65,6 +67,21 @@ class RoutineScheduler:
         self.consecutive_failure_threshold = consecutive_failure_threshold
         self.shutdown_timeout_seconds = shutdown_timeout_seconds
         self.cancel_timeout_seconds = cancel_timeout_seconds
+
+        # ACH-05-B: Validação estrita de routine_timeout_seconds
+        if routine_timeout_seconds is not None:
+            if isinstance(routine_timeout_seconds, bool) or not isinstance(routine_timeout_seconds, (int, float)):
+                raise ValueError(
+                    f"routine_timeout_seconds deve ser um número positivo ou None, obtido: {routine_timeout_seconds!r}"
+                )
+            if math.isnan(routine_timeout_seconds) or math.isinf(routine_timeout_seconds) or routine_timeout_seconds <= 0:
+                raise ValueError(
+                    f"routine_timeout_seconds deve ser finito e estritamente positivo (> 0), obtido: {routine_timeout_seconds!r}"
+                )
+            self.routine_timeout_seconds: Optional[float] = float(routine_timeout_seconds)
+        else:
+            self.routine_timeout_seconds = None
+
         self.deferral_expiration_seconds = deferral_expiration_seconds
         self.boot_deferral_expiration_seconds = boot_deferral_expiration_seconds
 
@@ -475,7 +492,6 @@ class RoutineScheduler:
                     now_civil = self.clock()
                     self._check_deferrals(now_civil)
                     eligible_ids = self.engine.tick(now_civil)
-                    self._consecutive_failures = 0
                 except Exception as e:
                     self._consecutive_failures += 1
                     self.log_audit("TICK_ERROR", {
@@ -542,7 +558,7 @@ class RoutineScheduler:
             raise
 
     async def _execute_supervised(self, routine_id: str) -> None:
-        """Executa uma rotina individual isolando falhas e registrando o desfecho terminal (B6, B9 e H3)."""
+        """Executa uma rotina individual isolando falhas e registrando o desfecho terminal (B6, B9, H3 e ACH-05-B)."""
         # Checagem preventiva adicional de segurança imediatamente antes do despacho (H3)
         if self._is_engine_blocked():
             self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
@@ -552,10 +568,114 @@ class RoutineScheduler:
             })
             return
 
-        try:
-            report = await self.engine.execute_routine(routine_id)
-            status = report.get("status", "unknown")
+        if self.routine_timeout_seconds is None:
+            # Comportamento padrão preservado: sem timeout global delimitador
+            try:
+                report = await self.engine.execute_routine(routine_id)
+                status = report.get("status", "unknown")
 
+                if status == "completed":
+                    terminal_status = "executed"
+                elif status == "cancelled":
+                    terminal_status = "cancelled"
+                else:
+                    terminal_status = "failed"
+
+                self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                    "id": routine_id,
+                    "status": terminal_status,
+                    "report": report,
+                })
+                self._consecutive_failures = 0
+
+            except asyncio.CancelledError:
+                self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                    "id": routine_id,
+                    "status": "cancelled",
+                    "reason": "routine_task_cancelled",
+                })
+                raise
+
+            except Exception as e:
+                self._consecutive_failures += 1
+                self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                    "id": routine_id,
+                    "status": "failed",
+                    "error": str(e),
+                    "consecutive": self._consecutive_failures,
+                })
+                if self._consecutive_failures >= self.consecutive_failure_threshold:
+                    self.pause()
+                    self.log_audit("SCHEDULER_AUTO_PAUSED_CONSECUTIVE_FAILURES", {
+                        "failures": self._consecutive_failures,
+                    })
+            finally:
+                if self._running_routine_id == routine_id:
+                    self._running_routine_id = None
+            return
+
+        # ACH-05-B: Timeout global ativado para rotina agendada
+        routine_task: Optional[asyncio.Task] = None
+        try:
+            routine_task = asyncio.create_task(self.engine.execute_routine(routine_id))
+            done, pending = await asyncio.wait(
+                {routine_task}, timeout=self.routine_timeout_seconds
+            )
+
+            if routine_task in pending:
+                # Verificação defensiva de borda: rotina concluiu na borda exata antes do cancelamento
+                if routine_task.done():
+                    if routine_task.cancelled():
+                        raise asyncio.CancelledError()
+                    exc = routine_task.exception()
+                    if exc is not None:
+                        raise exc
+                    report = routine_task.result()
+                else:
+                    # Timeout excedido
+                    self.log_audit("SCHEDULER_ROUTINE_TIMEOUT", {
+                        "id": routine_id,
+                        "timeout_seconds": self.routine_timeout_seconds,
+                    })
+                    # Solicita cancelamento da tarefa interna (sem acionar engine.stop_all)
+                    routine_task.cancel()
+                    # Aguarda janela delimitada de tolerância de cancelamento
+                    done_c, pending_c = await asyncio.wait(
+                        {routine_task}, timeout=self.cancel_timeout_seconds
+                    )
+                    if routine_task in pending_c or not routine_task.done():
+                        # Tarefa não cooperativa: transfere para supervisão
+                        self._supervise_pending_task(routine_task, routine_id)
+                    else:
+                        try:
+                            if not routine_task.cancelled():
+                                _ = routine_task.exception()
+                        except (asyncio.CancelledError, Exception):
+                            pass
+
+                    self._consecutive_failures += 1
+                    self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                        "id": routine_id,
+                        "status": "failed",
+                        "event": "routine_execution_timeout",
+                        "error": f"Routine execution timed out after {self.routine_timeout_seconds}s",
+                        "consecutive": self._consecutive_failures,
+                    })
+                    if self._consecutive_failures >= self.consecutive_failure_threshold:
+                        self.pause()
+                        self.log_audit("SCHEDULER_AUTO_PAUSED_CONSECUTIVE_FAILURES", {
+                            "failures": self._consecutive_failures,
+                        })
+                    return
+            else:
+                if routine_task.cancelled():
+                    raise asyncio.CancelledError()
+                exc = routine_task.exception()
+                if exc is not None:
+                    raise exc
+                report = routine_task.result()
+
+            status = report.get("status", "unknown")
             if status == "completed":
                 terminal_status = "executed"
             elif status == "cancelled":
@@ -571,6 +691,10 @@ class RoutineScheduler:
             self._consecutive_failures = 0
 
         except asyncio.CancelledError:
+            if routine_task is not None and not routine_task.done():
+                routine_task.cancel()
+                self._supervise_pending_task(routine_task, routine_id)
+
             self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
                 "id": routine_id,
                 "status": "cancelled",
