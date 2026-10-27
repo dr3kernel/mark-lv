@@ -272,13 +272,17 @@ Uma rotina é uma estrutura puramente declarativa serializada em JSON:
 
 ## 9. Plano de Fases de Implementação e Critérios de Aceite
 
-| Fase | Escopo Técnico | Arquivos Prováveis | Riscos Principais | Critério de Aceite Formal |
+| Fase | Escopo Técnico | Arquivos Principais | Riscos Principais | Status / Critério de Aceite Formal |
 | :---: | :--- | :--- | :--- | :--- |
-| **4.1** | Motor central (`core/routine_engine.py`), validação de esquema, persistência atômica e modo dry-run. | `core/routine_engine.py`<br>`tests/test_routine_engine.py` | Corrupção de JSON; bloqueio de thread no parse. | 100% de cobertura nos testes unitários do motor; validação atômica de escrita aprovada; dry-run funcional. |
-| **4.2** | Gatilhos de horário (relógio/cron) e gatilho de boot; controle de cooldown e ledger. | `core/routine_engine.py`<br>`tests/test_routine_scheduler.py` | Drift de relógio; disparo repetido em loops. | Testes com relógio simulado (`freezegun`/mock) comprovando respeito estrito a intervalos e fusos. |
-| **4.3** | Ferramenta `manage_routine` exposta ao modelo e integração com `main.py` e `TaskGroup`. | `main.py`<br>`actions/routine_action.py`<br>`tests/test_routine_action.py` | Concorrência com `_execute_tool`; travamento do loop. | Execução de rotina via comando de voz sem interferência na sessão Live; kill switch interrompendo em < 500 ms. |
-| **4.4** | Gatilhos de eventos de sistema (queda de rede, bateria, reconexão de hardware). | `core/connectivity_monitor.py`<br>`core/routine_engine.py` | Falsos positivos por ruído transitório de telemetria. | Disparo determinístico apenas após confirmação estabilizada do evento de hardware. |
-| **4.5** | Interface no Dashboard (PWA/HTML) com toggles de controle e telemetria de status. | `dashboard/server.py`<br>`dashboard/static/app.html`<br>`tests/test_dashboard_routines.py` | Dessincronização de estado entre UI web e backend. | Toggle de ativação e disparo manual refletidos em tempo real na interface web e persistidos no disco. |
+| **4.1** | Motor central (`core/routine_engine.py`), validação de esquema, persistência atômica e modo dry-run. | `core/routine_engine.py`<br>`tests/test_routine_engine.py` | Corrupção de JSON; bloqueio de thread no parse. | **[CONCLUÍDA - Commit `a97792c`]** 100% de cobertura nos testes unitários do motor; validação atômica de escrita aprovada; dry-run funcional. |
+| **4.2** | Gatilhos de horário (relógio/cron) e gatilho de boot; controle de cooldown e ledger. | `core/routine_scheduler.py`<br>`tests/test_routine_scheduler.py` | Drift de relógio; disparo repetido em loops. | **[CONCLUÍDA - Commit `1e3dcd1`]** Testes com relógio virtual comprovando respeito estrito a intervalos e fusos; despacho sequencial. |
+| **4.3** | Endurecimento de contratos, propriedades `is_killed`/`is_quarantined` e portão de confirmação. | `core/routine_engine.py`<br>`core/routine_scheduler.py` | Acesso indevido a atributos privados; bypass de segurança. | **[CONCLUÍDA - Commit `227197d`]** Propriedades públicas estritas, recusa de booleanos soltos em produção e fail-closed auditado. |
+| **4.4** | Criação de `core/routine_host.py` e amarração mínima cirúrgica no `main.py`. | `core/routine_host.py`<br>`main.py`<br>`tests/test_main_routine_wiring.py` | Concorrência com Gemini Live; estouro de linhas em main. | **[CONCLUÍDA - Commits `e4eb37d` / `3301c9e`]** Desligado por padrão (`enabled=false`); orçamento estrito de 39 linhas em `main.py`. |
+| **4.5.1** | Proteção canônica de arquivos de rotinas e ledger contra mutações externas. | `actions/file_controller.py`<br>`actions/code_helper.py`<br>`actions/file_processor.py` | Mutações arbitrárias de JSON/ledger por agentes ou ferramentas. | **[CONCLUÍDA - Commit `a0de7c6`]** Interceptação defensiva canônica com 43 testes dedicados em `test_routine_file_protection.py`. |
+| **4.5.2** | Fachada administrativa no host, timeouts determinísticos e serialização. | `core/routine_host.py`<br>`tests/test_routine_host.py` | Contenção de lock; timeouts indeterminados. | **[CONCLUÍDA - Commit `74d8c60`]** Fachada administrativa thread-safe, registro de host ativo e inspeção de lock da engine. |
+| **4.5.2-F.2** | Failsafes, resiliência de concorrência e supervisão assíncrona (ACH-01 a ACH-05). | `core/routine_engine.py`<br>`core/routine_host.py`<br>`core/routine_scheduler.py` | Tarefas órfãs; cancelamentos não cooperativos; falso timeout. | **[CONCLUÍDA - Commits `f2d900f`, `7540b17`, `a99cd5b`, `8db851f`]** 154 testes integrados de rotinas aprovados; supervisão contínua. |
+| **4.5.3** | Ferramenta `manage_routine` exposta ao modelo e integração com `main.py` e Gemini Live (Decisão D6). | `actions/routine_action.py`<br>`core/routine_host.py`<br>`tests/test_routine_action.py` | Concorrência com `_execute_tool`; travamento do loop. | **[PRÓXIMA ETAPA PLANEJADA]** Execução e consulta de rotina via voz/ferramenta; rotinas via voz nascem desabilitadas. |
+| **4.5.4** | Interface no Dashboard Local (PWA/HTML) com toggles de controle e telemetria de status. | `dashboard/server.py`<br>`dashboard/static/app.html`<br>`tests/test_dashboard_routines.py` | Dessincronização de estado entre UI web e backend. | **[PLANEJADA]** Toggle de ativação e disparo manual refletidos em tempo real na interface web e persistidos no disco. |
 
 ---
 
@@ -545,31 +549,40 @@ A auditoria minuciosa da versão canônica de [`main.py`](file:///C:/Users/andre
    - O host invoca `await routine_host.shutdown(timeout=5.0)`.
    - `scheduler.shutdown()` cancela cooperativamente rotinas em voo, espera até 5 s e desativa a task do loop.
 
-### 15.5 Plano de Execução das Próximas Etapas
+### 15.5 Plano de Execução das Etapas e Evolução do Roadmap
 
 ```mermaid
 flowchart TD
-    A["Etapa 4.3 Fase A<br/>Planejamento Arquitetural (Atual)"] --> B["Etapa 4.3 Fase B<br/>Endurecimento do Engine e Scheduler"]
-    B --> C["Etapa 4.4<br/>Criação de core/routine_host.py e Amarração no main.py"]
-    C --> D["Etapa 4.5<br/>Ferramentas de Voz para Gerenciamento (D6)"]
-    D --> E["Etapa 4.6<br/>Blindagem de Escrita em Ferramentas de Arquivo"]
-    E --> F["Etapa 4.7<br/>Homologação e Teste Real Supervisionado"]
+    A["Etapa 4.3 Fase B<br/>Endurecimento do Engine e Scheduler<br/>[CONCLUÍDA - 227197d]"] --> B["Etapa 4.4<br/>RoutineHostManager e main.py<br/>[CONCLUÍDA - 3301c9e]"]
+    B --> C["Etapa 4.5.1<br/>Proteção Canônica de Arquivos<br/>[CONCLUÍDA - a0de7c6]"]
+    C --> D["Etapa 4.5.2<br/>Fachada Administrativa no Host<br/>[CONCLUÍDA - 74d8c60]"]
+    D --> E["Etapa 4.5.2-F.2<br/>Hardening de Failsafes (ACH-01 a ACH-05)<br/>[CONCLUÍDA - 8db851f]"]
+    E --> F["Etapa 4.5.3<br/>Ferramenta manage_routine (D6)<br/>[PRÓXIMA ETAPA PLANEJADA]"]
+    F --> G["Etapa 4.5.4<br/>Interface no Dashboard Local (PWA)<br/>[PLANEJADA]"]
+    G --> H["Etapa 4.7<br/>Homologação e Teste Real Supervisionado<br/>[PLANEJADA]"]
 ```
 
-1. **Etapa 4.3 — Fase B (Endurecimento do Engine e Scheduler):**
-   - Implementação das propriedades `@property is_killed` e `@property is_quarantined` em `RoutineEngine`.
+1. **Etapa 4.3 — Fase B (Endurecimento do Engine e Scheduler) [CONCLUÍDA - Commit `227197d`]:**
+   - Implementação das propriedades públicas `@property is_killed` e `@property is_quarantined` em `RoutineEngine`.
    - Modificação de `clear_quarantine` e `enable_routine` para exigir `confirm_gate` ou callable em produção, recusando `bool` solto a menos que `allow_bool_for_testing=True` seja passado explicitamente.
    - Atualização e expansão de `tests/test_routine_engine.py` e `tests/test_routine_scheduler.py` cobrindo o novo contrato.
-2. **Etapa 4.4 (Criação de `core/routine_host.py` e Amarração em `main.py`):**
+2. **Etapa 4.4 (Criação de `core/routine_host.py` e Amarração em `main.py`) [CONCLUÍDA - Commits `e4eb37d` / `3301c9e`]:**
    - Criação do componente `RoutineHostManager` em `core/routine_host.py`.
-   - Amarração mínima em `main.py` (cerca de 20 linhas), com flag `routines.enabled` desligada por padrão.
-   - Testes unitários com mock de host validando todo o ciclo de vida.
-3. **Etapa 4.5 (Ferramentas de Gerenciamento de Rotina por Voz — D6):**
-   - Implementação das ferramentas de consulta e cadastro via voz.
+   - Amarração cirúrgica em `main.py` (39 linhas adicionadas), com flag `routines.enabled` desligada por padrão.
+   - Suíte `tests/test_main_routine_wiring.py` (6 testes) validando todo o ciclo de vida e emergência.
+3. **Etapa 4.5.1 (Proteção Canônica de Arquivos de Rotinas) [CONCLUÍDA - Commit `a0de7c6`]:**
+   - Salvaguarda canônica contra mutação externa dos arquivos `config/routines.json*`, `config/routines_config.json` e `memory/routines_ledger.json`.
+   - Interceptação defensiva em `actions/file_controller.py`, `actions/code_helper.py` e `actions/file_processor.py` (43 testes em `test_routine_file_protection.py`).
+4. **Etapa 4.5.2 (Fachada Administrativa no Host) [CONCLUÍDA - Commit `74d8c60`]:**
+   - Métodos públicos administrativos thread-safe, registro de host ativo e timeout determinístico com inspeção técnica de lock.
+5. **Etapa 4.5.2-F.2 (Hardening de Failsafes e Tolerância Assíncrona) [CONCLUÍDA - Commits `f2d900f`, `7540b17`, `a99cd5b`, `8db851f`]:**
+   - Resolução completa dos achados de integridade e concorrência ACH-01 a ACH-05 com supervisão contínua de tarefas não cooperativas e timeout global delimitador.
+6. **Etapa 4.5.3 (Ferramentas de Gerenciamento de Rotina por Voz — Decisão D6) [PRÓXIMA ETAPA PLANEJADA]:**
+   - Implementação da ferramenta `manage_routine` no agente Gemini Live para consulta, execução, habilitação e desabilitação via voz.
    - Garantia de que rotinas registradas por voz recebam `created_via_voice=True`, nascendo desabilitadas e aguardando aprovação explícita.
-4. **Etapa 4.6 (Blindagem de Escrita de Arquivos):**
-   - Adição de salvaguarda de integridade em `actions/file_controller.py`, `actions/dev_agent.py` e `actions/desktop.py` para impedir modificação dos arquivos `config/routines.json*` e `memory/routines_ledger.json`.
-5. **Etapa 4.7 (Homologação e Teste Real Supervisionado):**
+7. **Etapa 4.5.4 (Integração no Dashboard Local PWA/HTML) [PLANEJADA]:**
+   - Card dedicado no Dashboard web para controle operacional, visualização de logs e disparo manual.
+8. **Etapa 4.7 (Homologação e Teste Real Supervisionado) [PLANEJADA]:**
    - Execução do protocolo com operador presente, ativando `routines.enabled=True`, validando disparos pontuais, adiamento em fala e resposta ao atalho de emergência.
 
 ### 15.6 Protocolo de Teste Real Supervisionado (Checklist Pré-Liberação)
@@ -658,3 +671,116 @@ A suíte `tests/test_main_routine_wiring.py` (6 testes) valida de forma abrangen
    - Conectar a sessão Live e observar o disparo da rotina após os 15 s de boot delay.
    - Acionar o atalho de emergência e confirmar a interrupção da rotina no log sem afetar a estabilidade do JARVIS.
    - Remover o arquivo de configuração ao término do teste para restabelecer o modo desligado padrão.
+
+---
+
+## 18. Proteção Canônica de Arquivos de Rotinas (Etapa 4.5.1 — Commit `a0de7c6`)
+
+### 18.1 Escopo e Salvaguardas de Integridade
+A Etapa 4.5.1 estabeleceu a proteção canônica dos arquivos de configuração, definições e ledger do subsistema de rotinas contra alterações externas inadvertidas ou não autorizadas por ferramentas de sistema de arquivos:
+- `config/routines.json` (definições de rotinas)
+- `config/routines.json.sha256` (hash de integridade)
+- `config/routines_config.json` (ativação do subsistema)
+- `memory/routines_ledger.json` (ledger de auditoria e idempotência)
+
+### 18.2 Interceptação Defensiva Canônica
+Foram aplicadas travas canônicas em três módulos despachantes com operações no sistema de arquivos:
+1. `actions/file_controller.py`: bloqueio em `create_file`, `write_file`, `delete_file`, `delete_folder`, `move_file`, `copy_file` e `rename_file`.
+2. `actions/code_helper.py`: bloqueio em operações de gravação e manipulação de código (`save_file`, `create_file`, `explain_action`).
+3. `actions/file_processor.py`: bloqueio na extração de arquivos compactados contra sobreescrita direta ou via symlinks/path traversal.
+
+A verificação (`is_protected_routine_path`) aplica:
+- Normalização de caminhos relativos e absolutos com resolução canônica de caminho (`Path.resolve()`).
+- Prevenção contra *path traversal* (`..`) e desvios de separadores (`/` e `\`).
+- Tratamento nativo de *case-insensitivity* em ambientes Windows.
+- Fail-closed: qualquer exceção durante a verificação de caminho é tratada como tentativa bloqueada com log de segurança.
+
+A suíte `tests/test_routine_file_protection.py` (43 testes coletados) valida exaustivamente todas as operações, caminhos e variações de traversal.
+
+---
+
+## 19. Fachada Administrativa no RoutineHostManager (Etapa 4.5.2 — Commit `74d8c60`)
+
+### 19.1 Métodos Públicos da Fachada Administrativa
+Para permitir que futuros agentes, interfaces (voz / dashboard) e ferramentas controlem as rotinas de forma segura, a Etapa 4.5.2 expôs uma API administrativa thread-safe encapsulada em `core/routine_host.py`:
+- `list_routines() -> List[Dict[str, Any]]`: snapshot isolado por cópia profunda (`copy.deepcopy`) sob lock administrativo (`_admin_lock`). Fail-safe: retorna `[]` se desativado ou sem motor.
+- `get_routine(routine_id: str) -> Optional[Dict[str, Any]]`: consulta pontual isolada.
+- `enable_routine(routine_id: str, user_approval: Any = None) -> Dict[str, Any]`: habilitação segura exigindo aprovação prévia via callable dinâmico ou `confirm_gate`, com fail-safe na persistência.
+- `disable_routine(routine_id: str, user_approval: Any = None) -> Dict[str, Any]`: desativação segura protegida por `_admin_lock`.
+- `clear_quarantine(user_approval: Any = None) -> Dict[str, Any]`: levantamento vigiado de quarentena.
+- `execute_routine_manual(routine_id: str, dry_run: bool = False, timeout: Optional[float] = None) -> Dict[str, Any]`: disparo manual direto com isolamento estrito de timeout e fila prioritária.
+
+### 19.2 Registro Global da Instância Ativa
+Funções de módulo thread-safe em `core/routine_host.py`:
+- `register_active_host(host: RoutineHostManager) -> None`
+- `get_active_host() -> Optional[RoutineHostManager]`
+- `unregister_active_host(host: RoutineHostManager) -> None`
+
+Esse registro viabiliza o consumo da instância ativa do host por ferramentas desacopladas (como `manage_routine` no Gemini Live ou endpoints do dashboard) sem criar acoplamento circular nem quebrar o modelo de injeção de dependências.
+
+### 19.3 Timeout Determinístico e Inspeção de Lock
+O método estático `_is_task_waiting_on_engine_lock(task, lock)` inspeciona a fila de espera do `asyncio.Lock` da engine:
+- Permite diferenciar timeouts ocorridos durante a contenção de lock de timeouts ocorridos durante a execução real de passos.
+- Evita mutações desnecessárias de estado caso a tarefa tenha expirado antes de obter posse do lock da engine.
+
+---
+
+## 20. Hardening de Failsafes e Tolerância Assíncrona (Série 4.5.2-F.2)
+
+A série F.2 (resolução e blindagem dos achados ACH-01 a ACH-05) consolidou a resiliência assíncrona do motor, do host e do agendador:
+
+### 20.1 ACH-01 e ACH-04: Invariantes do Engine e Falhas do Despachante (Commit `f2d900f`)
+- **ACH-01 (RoutineEngine):** Limpeza no `finally` de `execute_routine` restrita estritamente a `self._current_cancel_event is local_cancel_event`. Impede que o término de uma corotina limpe o evento de cancelamento pertencente a outra corotina concorrente. Cancelamentos externos propagam `asyncio.CancelledError` limpando as invariantes sem corrupção de estado.
+- **ACH-04 (RoutineEngine & Host):** Reconhecimento formal de saídas de despachante que retornam dicionários operacionais com `{"status": "failed", "error": ...}`. O motor trata o retorno como falha real do passo, loga `STEP_ERROR` e respeita a política `on_error` declarativa do passo ou da rotina (`abort` vs `continue`).
+
+### 20.2 ACH-02: Cancelamento Delimitado e Supervisão Contínua no Host (Commit `7540b17`)
+- **Janela Delimitada (`cancel_timeout_seconds=2.0`):** Cancelamentos em `execute_routine_manual` aguardam até o limite configurado antes de liberar a execução do chamador.
+- **Supervisão Contínua de Tarefas Desobedientes:** Tarefas que ignoram o cancelamento não são abandonadas como órfãs; são retidas em `_pending_cancelled_tasks` com callback `_on_late_task_done` para observar conclusão ou exceções tardias.
+- **Serialização de Despacho:** O predicado `_has_active_tasks()` verifica tarefas em execução e pendentes em supervisão, prevenindo que uma nova rotina tente adquirir o lock da engine enquanto corotinas anteriores ainda estiverem ativas em background.
+
+### 20.3 ACH-05-A, ACH-05-C e ACH-05-D: Ciclo de Vida do Scheduler (Commit `a99cd5b`)
+- **ACH-05-A (Encerramento Bounded no Shutdown):** `RoutineScheduler.shutdown()` concede janela delimitada (`shutdown_timeout_seconds` + `cancel_timeout_seconds`). Tarefas que não terminarem são movidas para `_supervise_pending_task()`.
+- **ACH-05-C (Preservação da Fila no Stop):** `RoutineScheduler.stop()` cancela sob supervisão a tarefa ativa em voo, mas preserva intactos os itens enfileirados em `_queue` sem emitir descartes indevidos.
+- **ACH-05-D (Observação de Exceções Tardias):** O callback `_on_late_task_done` no scheduler captura e registra exceções tardias em tarefas canceladas (`SCHEDULER_LATE_EXCEPTION` e `ROUTINE_TERMINAL_OUTCOME`), prevenindo avisos de *unhandled task exception*.
+- **Serialização de Despacho no Agendador:** O loop `_run_loop()` verifica `not self._has_active_tasks()` antes de despachar o próximo item da fila, bloqueando novos despachos enquanto corotinas anteriores canceladas permanecerem ativas em supervisão.
+- **Idempotência:** Chamadas sucessivas a `stop()` e `shutdown()` são idempotentes e operam como no-ops seguros se o agendador já estiver no estado de destino.
+
+### 20.4 ACH-05-B: Timeout Global de Rotinas Agendadas (Commit `8db851f`)
+- **Parâmetro `routine_timeout_seconds: Optional[float] = None`:**
+  - Padrão `None` preserva integralmente o caminho de execução direta anterior.
+  - Validação defensiva rigorosa: rejeita tipos não numéricos, booleanos (`True`/`False`), valores `<= 0`, `NaN` e `inf` com `ValueError`.
+- **Delimitação Temporal Supervisionada:**
+  - Despacho assíncrono delimitado via `asyncio.wait({routine_task}, timeout=self.routine_timeout_seconds)`.
+  - Checagem defensiva de conclusão na borda temporal exata antes de solicitar o cancelamento forçado.
+  - Cancelamento direcionado: dispara `routine_task.cancel()` apenas na rotina específica, sem acionar `engine.stop_all()`.
+  - Transferência de tarefas não cooperativas para supervisão contínua caso excedam `cancel_timeout_seconds`.
+- **Auditoria e Desfecho Terminal:**
+  - Emissão de `SCHEDULER_ROUTINE_TIMEOUT`.
+  - Registro terminal `ROUTINE_TERMINAL_OUTCOME` com `status="failed"` e `event="routine_execution_timeout"`.
+- **Política de Falhas Consecutivas e Auto-Pausa:**
+  - Remoção do reset indevido de `_consecutive_failures` que ocorria a cada ciclo do tick de `_run_loop()`.
+  - O contador agora é incrementado em falhas de rotina, timeouts e erros de tick, sendo zerado estritamente em execuções concluídas com sucesso (`terminal_status="executed"`) ou em comandos de retomada/início (`resume()` / `start()`).
+  - Auto-pausa acionada ao atingir `consecutive_failure_threshold` (default: 5).
+- **Encerramento Concorrente (Fechamento da Lacuna M-01):**
+  - Validação comprovada de que a invocação de `shutdown()` concorrentemente a uma rotina com timeout global ativo cancela a tarefa, aciona `stop_all` do motor, não produz falsos timeouts, limpa tarefas e encerra o sistema cooperativamente sem desfechos terminais duplicados.
+
+---
+
+## 21. Consolidação da Suíte Integrada e Próximos Passos
+
+### 21.1 Registro da Suíte de Testes Integrada (154 testes)
+A validação cruzada do subsistema de rotinas registrou aprovação na suíte combinada de 154 testes assíncronos (evidência histórica registrada na etapa F.2.33):
+- `tests/test_routine_engine.py`: 35 testes coletados
+- `tests/test_routine_file_protection.py`: 43 testes coletados
+- `tests/test_routine_host.py`: 37 testes coletados
+- `tests/test_routine_scheduler.py`: 33 testes coletados
+- `tests/test_main_routine_wiring.py`: 6 testes coletados
+- **Total:** 154 passed, 2 warnings (avisos pré-existentes de depreciação de terceiros em `google.genai.types` e `pynvml`).
+
+*Nota metodológica:* Esses números refletem a contagem de testes coletados por módulo e a aprovação registrada na execução combinada da etapa F.2.33 em ambiente de homologação, constituindo evidência histórica daquela validação, não garantia universal de ausência de falhas em cenários não cobertos.
+
+### 21.2 Próxima Etapa Planejada: Etapa 4.5.3 (Ferramenta `manage_routine` / Decisão D6)
+Com a fachada administrativa consolidada e os failsafes de concorrência blindados, o roadmap posiciona-se para a conexão do motor ao modelo conversacional:
+- **Ferramenta `manage_routine` no Gemini Live:** Ações `"list"`, `"run"`, `"enable"`, `"disable"`, `"status"`.
+- **Salvaguarda de Criação por Voz:** Rotinas registradas via comando conversacional recebem forçosamente `created_via_voice=True`, nascendo desabilitadas e aguardando confirmação explícita do usuário.
+- **Consumo da Fachada Administrativa:** Utilização de `get_active_host()` sem acesso a estruturas protegidas do motor.
