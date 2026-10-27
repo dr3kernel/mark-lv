@@ -281,8 +281,8 @@ Uma rotina é uma estrutura puramente declarativa serializada em JSON:
 | **4.5.1** | Proteção canônica de arquivos de rotinas e ledger contra mutações externas. | `actions/file_controller.py`<br>`actions/code_helper.py`<br>`actions/file_processor.py` | Mutações arbitrárias de JSON/ledger por agentes ou ferramentas. | **[CONCLUÍDA - Commit `a0de7c6`]** Interceptação defensiva canônica com 43 testes dedicados em `test_routine_file_protection.py`. |
 | **4.5.2** | Fachada administrativa no host, timeouts determinísticos e serialização. | `core/routine_host.py`<br>`tests/test_routine_host.py` | Contenção de lock; timeouts indeterminados. | **[CONCLUÍDA - Commit `74d8c60`]** Fachada administrativa thread-safe, registro de host ativo e inspeção de lock da engine. |
 | **4.5.2-F.2** | Failsafes, resiliência de concorrência e supervisão assíncrona (ACH-01 a ACH-05). | `core/routine_engine.py`<br>`core/routine_host.py`<br>`core/routine_scheduler.py` | Tarefas órfãs; cancelamentos não cooperativos; falso timeout. | **[CONCLUÍDA - Commits `f2d900f`, `7540b17`, `a99cd5b`, `8db851f`]** 154 testes integrados de rotinas aprovados; supervisão contínua. |
-| **4.5.3** | Ferramenta `manage_routine` exposta ao modelo e integração com `main.py` e Gemini Live (Decisão D6). | `actions/routine_action.py`<br>`core/routine_host.py`<br>`tests/test_routine_action.py` | Concorrência com `_execute_tool`; travamento do loop. | **[PRÓXIMA ETAPA PLANEJADA]** Execução e consulta de rotina via voz/ferramenta; rotinas via voz nascem desabilitadas. |
-| **4.5.4** | Interface no Dashboard Local (PWA/HTML) com toggles de controle e telemetria de status. | `dashboard/server.py`<br>`dashboard/static/app.html`<br>`tests/test_dashboard_routines.py` | Dessincronização de estado entre UI web e backend. | **[PLANEJADA]** Toggle de ativação e disparo manual refletidos em tempo real na interface web e persistidos no disco. |
+| **4.5.3** | Ferramenta `manage_routine` exposta ao modelo e integração com Gemini Live (Decisão D6). | `actions/routine_action.py`<br>`tests/test_routine_action.py`<br>`tests/test_action_loader.py` | Concorrência com `_execute_tool`; travamento do loop. | **[CONCLUÍDA]** 5 operações (`list`, `status`, `disable`, `enable`, `run`); portão HUD para enable; recusa de disparo real desabilitado; 27 testes dedicados em `test_routine_action.py`. |
+| **4.5.4** | Interface no Dashboard Local (PWA/HTML) com toggles de controle e telemetria de status. | `dashboard/server.py`<br>`dashboard/static/app.html`<br>`tests/test_dashboard_routines.py` | Dessincronização de estado entre UI web e backend. | **[PRÓXIMA ETAPA PLANEJADA]** Toggle de ativação e disparo manual refletidos em tempo real na interface web e persistidos no disco. |
 
 ---
 
@@ -557,8 +557,8 @@ flowchart TD
     B --> C["Etapa 4.5.1<br/>Proteção Canônica de Arquivos<br/>[CONCLUÍDA - a0de7c6]"]
     C --> D["Etapa 4.5.2<br/>Fachada Administrativa no Host<br/>[CONCLUÍDA - 74d8c60]"]
     D --> E["Etapa 4.5.2-F.2<br/>Hardening de Failsafes (ACH-01 a ACH-05)<br/>[CONCLUÍDA - 8db851f]"]
-    E --> F["Etapa 4.5.3<br/>Ferramenta manage_routine (D6)<br/>[PRÓXIMA ETAPA PLANEJADA]"]
-    F --> G["Etapa 4.5.4<br/>Interface no Dashboard Local (PWA)<br/>[PLANEJADA]"]
+    E --> F["Etapa 4.5.3<br/>Ferramenta manage_routine (D6)<br/>[CONCLUÍDA]"]
+    F --> G["Etapa 4.5.4<br/>Interface no Dashboard Local (PWA)<br/>[PRÓXIMA ETAPA PLANEJADA]"]
     G --> H["Etapa 4.7<br/>Homologação e Teste Real Supervisionado<br/>[PLANEJADA]"]
 ```
 
@@ -577,10 +577,12 @@ flowchart TD
    - Métodos públicos administrativos thread-safe, registro de host ativo e timeout determinístico com inspeção técnica de lock.
 5. **Etapa 4.5.2-F.2 (Hardening de Failsafes e Tolerância Assíncrona) [CONCLUÍDA - Commits `f2d900f`, `7540b17`, `a99cd5b`, `8db851f`]:**
    - Resolução completa dos achados de integridade e concorrência ACH-01 a ACH-05 com supervisão contínua de tarefas não cooperativas e timeout global delimitador.
-6. **Etapa 4.5.3 (Ferramentas de Gerenciamento de Rotina por Voz — Decisão D6) [PRÓXIMA ETAPA PLANEJADA]:**
-   - Implementação da ferramenta `manage_routine` no agente Gemini Live para consulta, execução, habilitação e desabilitação via voz.
-   - Garantia de que rotinas registradas por voz recebam `created_via_voice=True`, nascendo desabilitadas e aguardando aprovação explícita.
-7. **Etapa 4.5.4 (Integração no Dashboard Local PWA/HTML) [PLANEJADA]:**
+6. **Etapa 4.5.3 (Ferramenta `manage_routine` no Gemini Live — Decisão D6) [CONCLUÍDA]:**
+   - Implementação de `actions/routine_action.py` cobrindo 5 operações canônicas (`list`, `status`, `disable`, `enable`, `run`) e 27 testes dedicados em `tests/test_routine_action.py`.
+   - Validação estrita de argumentos e consumo desacoplado da fachada administrativa do `RoutineHostManager`.
+   - Habilitação subordinada obrigatoriamente a portão físico de confirmação no HUD via `core.confirm.request`.
+   - Execução manual de rotinas desabilitadas restrita exclusivamente ao modo de simulação (`dry_run=True`), com recusa preventiva de disparos reais.
+7. **Etapa 4.5.4 (Integração no Dashboard Local PWA/HTML) [PRÓXIMA ETAPA PLANEJADA]:**
    - Card dedicado no Dashboard web para controle operacional, visualização de logs e disparo manual.
 8. **Etapa 4.7 (Homologação e Teste Real Supervisionado) [PLANEJADA]:**
    - Execução do protocolo com operador presente, ativando `routines.enabled=True`, validando disparos pontuais, adiamento em fala e resposta ao atalho de emergência.
@@ -766,21 +768,68 @@ A série F.2 (resolução e blindagem dos achados ACH-01 a ACH-05) consolidou a 
 
 ---
 
-## 21. Consolidação da Suíte Integrada e Próximos Passos
+## 21. Consolidação da Suíte Integrada e Histórico de Validação
 
-### 21.1 Registro da Suíte de Testes Integrada (154 testes)
-A validação cruzada do subsistema de rotinas registrou aprovação na suíte combinada de 154 testes assíncronos (evidência histórica registrada na etapa F.2.33):
+### 21.1 Registro da Suíte de Testes Integrada (183 testes)
+A validação cruzada do subsistema de rotinas registrou aprovação na suíte combinada expandida de 183 testes unitários e de integração (validação da Etapa 4.5.3):
 - `tests/test_routine_engine.py`: 35 testes coletados
 - `tests/test_routine_file_protection.py`: 43 testes coletados
 - `tests/test_routine_host.py`: 37 testes coletados
 - `tests/test_routine_scheduler.py`: 33 testes coletados
 - `tests/test_main_routine_wiring.py`: 6 testes coletados
-- **Total:** 154 passed, 2 warnings (avisos pré-existentes de depreciação de terceiros em `google.genai.types` e `pynvml`).
+- `tests/test_routine_action.py`: 27 testes coletados (Etapa 4.5.3)
+- `tests/test_action_loader.py`: 2 testes coletados (19 ferramentas ativas)
+- **Total:** 183 passed, 2 warnings (avisos pré-existentes de depreciação de terceiros em `google.genai.types` e `pynvml`).
 
-*Nota metodológica:* Esses números refletem a contagem de testes coletados por módulo e a aprovação registrada na execução combinada da etapa F.2.33 em ambiente de homologação, constituindo evidência histórica daquela validação, não garantia universal de ausência de falhas em cenários não cobertos.
+*Nota metodológica:* Esses números refletem a contagem de testes coletados por módulo e a aprovação registrada na execução em ambiente de homologação, constituindo evidência técnica comprovada daquela validação, não garantia universal de ausência de falhas em cenários não cobertos.
 
-### 21.2 Próxima Etapa Planejada: Etapa 4.5.3 (Ferramenta `manage_routine` / Decisão D6)
-Com a fachada administrativa consolidada e os failsafes de concorrência blindados, o roadmap posiciona-se para a conexão do motor ao modelo conversacional:
-- **Ferramenta `manage_routine` no Gemini Live:** Ações `"list"`, `"run"`, `"enable"`, `"disable"`, `"status"`.
-- **Salvaguarda de Criação por Voz:** Rotinas registradas via comando conversacional recebem forçosamente `created_via_voice=True`, nascendo desabilitadas e aguardando confirmação explícita do usuário.
-- **Consumo da Fachada Administrativa:** Utilização de `get_active_host()` sem acesso a estruturas protegidas do motor.
+---
+
+## 22. Arquitetura e Contrato da Ferramenta `manage_routine` (Etapa 4.5.3 / Decisão D6)
+
+### 22.1 Finalidade e Mecanismo de Descoberta
+A ferramenta `manage_routine` (`actions/routine_action.py`) expõe ao modelo multimodal Gemini Live o controle conversacional e a consulta do subsistema de rotinas automatizadas do JARVIS. A ferramenta é descoberta dinamicamente pelo `core/action_loader.py` através do dicionário exportado `TOOL`, integrando-se ao catálogo do modelo sem edição invasiva em `main.py`.
+
+### 22.2 As Cinco Operações Autorizadas
+A ferramenta é estritamente restrita a 5 ações canônicas via parâmetro `action`:
+1. **`list`:** Apresenta lista concisa e formatada para fala com todas as rotinas cadastradas (nome, ID, estado ativa/inativa e tipo de gatilho).
+2. **`status`:**
+   - *Sem `routine_id`:* Reporta o estado operacional global imutável do subsistema (estado do scheduler, contagem de rotinas ativas, status de quarentena e parada de emergência).
+   - *Com `routine_id`:* Localiza a rotina específica e reporta nome, estado, tipo de gatilho, quantidade de passos e eventuais alertas de quarentena ou emergência.
+3. **`disable`:** Desabilita imediatamente a rotina indicada persistindo `enabled=False` em disco sob `_admin_lock` do host. Não requer confirmação humana (ação defensiva imediata).
+4. **`enable`:** Submete a ativação da rotina ao portão humano físico de confirmação no HUD. A rotina só é persistida como ativa após aprovação física explícita.
+5. **`run`:** Solicita execução manual com timeout determinístico de 20 segundos e ausência de retentativas automáticas pós-timeout (sem garantia de idempotência caso haja novo disparo manual após desfecho indeterminado).
+
+### 22.3 Validação Rigorosa de Argumentos e Identificadores
+- **Parâmetros Inesperados:** Qualquer parâmetro fora de `{"action", "routine_id", "dry_run"}` é sumariamente recusado com `[ERRO]`.
+- **Tipagem Estrita de `dry_run`:** Requer `isinstance(val, bool)`. Strings (`"true"`, `"false"`) ou números inteiros são estritamente rejeitados sem coerção implícita.
+- **Tipagem de `routine_id`:** Exige string não vazia. Invocações das operações `run`, `enable` e `disable` sem `routine_id` são bloqueadas antes de atingir o host.
+- **Consumo Desacoplado da Fachada:** `manage_routine` interage unicamente através de `get_active_host()` e dos métodos públicos de `RoutineHostManager`, preservando o encapsulamento estrito das estruturas internas (`_lock`, `_routines`, `_kill_switch_active`). Se o host for `None` ou `enabled=False`, a ferramenta retorna mensagem amigável sem lançar exceções.
+
+### 22.4 Segurança da Operação `enable` e Dependência da Interface Gráfica
+- **Portão Humano Obrigatório no HUD:** O modelo de IA não tem permissão para ativar rotinas diretamente por parâmetro. A operação `enable` invoca `core.confirm.request(...)`, condicionando a ativação à confirmação por banner com botões CONFIRM / CANCEL na interface gráfica (HUD).
+- **Callback Fechado:** A ativação real via `host.enable_routine(routine_id, user_approval=lambda: True)` ocorre exclusivamente dentro do callback disparado por `confirm.resolve(accepted=True)` quando o usuário clica fisicamente no HUD.
+- **Prevenção de Empilhamento e Caducidade:** Se já houver confirmação pendente (`confirm.pending_title()`), a solicitação é recusada. O banner expira irreversivelmente após 90 segundos (`TIMEOUT_SECONDS = 90.0`), descartando o callback.
+- **Dependência do HUD (Headless):** Se a interface gráfica não estiver conectada (`_show_cb is None`), a solicitação é recusada defensivamente, garantindo que o sistema nunca ative rotinas às cegas.
+- **Bloqueio em Quarentena e Emergência:** Habilitações são terminantemente bloqueadas se `st.is_quarantined` ou `st.is_killed` estiverem ativos.
+
+### 22.5 Política de Execução e Garantias de Simulação (`dry_run`)
+- **Rotinas Desabilitadas:**
+  - *Com `dry_run=False` (Disparo Real):* A execução é **recusada** preventivamente com `[RECUSADO]`, impedindo acionamentos operacionais de rotinas inativas via voz.
+  - *Com `dry_run=True` (Simulação):* A execução é **permitida**, viabilizando testes de integridade e validação sem efeitos externos.
+- **Garantias de `dry_run`:** Em modo de simulação, o motor valida os passos e parâmetros, mas **omite completamente o despacho a ferramentas externas** (`self.tool_dispatcher`), retornando `status="dry_run_success"`.
+- **Limitações de `dry_run`:** A simulação comprova a validade estrutural da rotina e dos parâmetros declarados, mas não valida a disponibilidade em tempo real de serviços de rede de terceiros ou dispositivos periféricos.
+
+### 22.6 Limitações de Timeout, Estado Indeterminado e Tarefas em Andamento
+- **Timeout Determinístico de 20s:** O disparo manual aplica timeout estrito de 20 segundos via `execute_routine_manual_threadsafe`, inferior ao timeout padrão de 25s de `main.py`.
+- **Classificação Conservadora:** Se ocorrer timeout, o host diferencia se a rotina estava suspensa aguardando o lock (`WAITING_LOCK`), em despacho (`DISPATCHING`) ou em estado desconhecido (`UNKNOWN`).
+- **Estado Indeterminado:** Se o timeout ocorrer durante o despacho de passos, a ferramenta reporta expressamente `Estado: execução subjacente incerta` e o status de cancelamento (`pendente` ou `concluído`), não garantindo que ferramentas externas já acionadas tenham sido interrompidas.
+- **Diferença entre Desabilitar e Interromper:** A operação `disable` apenas altera a flag da rotina para o futuro; ela **não cancela retroativamente** tarefas que já estejam em voo no momento da desativação. A resposta ao modelo explicita essa ressalva.
+- **Ausência de Retentativas Automáticas e Limites de Idempotência:** Timeouts não disparam retentativas automáticas pelo sistema, prevenindo duplicações autônomas. Contudo, não há garantia absoluta de idempotência se o usuário ou o modelo solicitar uma nova execução manual após um timeout classificado como incerto/indeterminado, visto que ferramentas externas já acionadas podem ter produzido efeitos colaterais.
+
+---
+
+## 23. Próxima Etapa Planejada: Etapa 4.5.4 (Interface no Dashboard Local PWA/HTML)
+Com a fachada administrativa consolidada e a ferramenta `manage_routine` integrada ao Gemini Live, o roadmap avança para a interface gráfica de controle:
+- **Card de Rotinas no Dashboard Local:** Exibição em tempo real de rotinas cadastradas, toggles de ativação/desativação e botão de disparo manual.
+- **Telemetria e Logs:** Visualização das últimas execuções a partir do ledger em `memory/routines_ledger.json`.

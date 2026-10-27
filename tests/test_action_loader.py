@@ -14,6 +14,7 @@ EXPECTED_TOOLS = {
     "file_processor",
     "flight_finder",
     "game_updater",
+    "manage_routine",
     "open_app",
     "reminder",
     "send_message",
@@ -30,11 +31,11 @@ def test_discover_actions_discovers_all_tools():
     registry = discover_actions(actions_dir)
 
     discovered_names = registry.names()
-    assert len(discovered_names) == 18, f"Expected 18 tools, got {len(discovered_names)}: {discovered_names}"
+    assert len(discovered_names) == 19, f"Expected 19 tools, got {len(discovered_names)}: {discovered_names}"
     assert discovered_names == EXPECTED_TOOLS
 
     decls = registry.get_tool_declarations()
-    assert len(decls) == 18
+    assert len(decls) == 19
     for decl in decls:
         assert "name" in decl
         assert "description" in decl
