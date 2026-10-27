@@ -605,7 +605,6 @@ async def test_shutdown_cooperative_cancellation_no_orphan(temp_engine_paths, vt
 
     # Executa shutdown enquanto a rotina longa está ativa
     await scheduler.shutdown()
-
     assert scheduler._running_task is None
     assert scheduler.state == SchedulerState.SHUTDOWN
     assert any("SCHEDULER_SHUTDOWN_COMPLETE" in log for log in logs)
@@ -787,3 +786,289 @@ def test_contract_scheduler_no_private_engine_access_or_reversal():
                 assert node.attr not in ("clear_quarantine", "resume_from_kill_switch", "lift_quarantine_with_approval"), (
                     f"Scheduler chama método proibido que reverte travas do engine: {node.attr}"
                 )
+
+
+# ==============================================================================
+# TESTES DE REGRESSÃO ACH-05: CICLO DE VIDA E SUPERVISÃO DO SCHEDULER (F.2.23)
+# ==============================================================================
+
+
+@pytest.mark.asyncio
+async def test_ach05a_shutdown_uncooperative_task_bounded_wait_and_supervision(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-A/D: Shutdown com tarefa não cooperativa retorna dentro do prazo delimitado e supervisiona."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+    unblock_event = asyncio.Event()
+
+    async def uncooperative_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+            return "late_done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=uncooperative_dispatcher)
+    r = _make_routine("uncoop_routine")
+    engine.register_routine(r)
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        shutdown_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("uncoop_routine")
+
+    scheduler.start()
+    await task_started.wait()
+
+    # Executa shutdown enquanto a rotina não cooperativa está ativa
+    # Deve retornar delimitadamente sem bloquear indefinidamente
+    await scheduler.shutdown()
+    assert scheduler.state == SchedulerState.SHUTDOWN
+    assert len(scheduler._pending_cancelled_tasks) == 1
+    assert any("SHUTDOWN_CANCEL_TIMEOUT" in log for log in logs)
+
+    # Libera a tarefa tardiamente
+    unblock_event.set()
+    await asyncio.sleep(0.02)
+
+    # Tarefa concluída e removida da supervisão
+    assert len(scheduler._pending_cancelled_tasks) == 0
+    assert any("SCHEDULER_LATE_COMPLETED" in log for log in logs)
+
+
+class LateFailureError(BaseException):
+    """Exceção base para testar término tardio anômalo que ultrapassa Exception."""
+    pass
+
+
+@pytest.mark.asyncio
+async def test_ach05d_supervision_observes_late_exception(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-D: Exceção tardia em tarefa cancelada do scheduler é observada sem gerar unhandled exception."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+    unblock_event = asyncio.Event()
+
+    async def failing_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+            raise LateFailureError("Erro tardio simulado no scheduler")
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=failing_dispatcher)
+    r = _make_routine("failing_routine")
+    engine.register_routine(r)
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        shutdown_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("failing_routine")
+
+    scheduler.start()
+    await task_started.wait()
+
+    # Executa shutdown
+    await scheduler.shutdown()
+    assert len(scheduler._pending_cancelled_tasks) == 1
+
+    # Libera para que dispare a exceção tardiamente
+    unblock_event.set()
+    await asyncio.sleep(0.02)
+
+    # Exceção tardia consumida e logada com sucesso
+    assert len(scheduler._pending_cancelled_tasks) == 0
+    assert any("SCHEDULER_LATE_EXCEPTION" in log and "Erro tardio simulado" in log for log in logs)
+
+
+@pytest.mark.asyncio
+async def test_ach05c_stop_cancels_running_task_and_preserves_queue(temp_engine_paths, vtime, audit_collector):
+    """ACH-05-C: stop() cancela e supervisiona tarefa ativa, preservando itens na fila sem descartar."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    r1_started = asyncio.Event()
+    unblock_r1 = asyncio.Event()
+
+    async def stopping_dispatcher(tool, params):
+        r1_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_r1.wait()
+            return "r1_done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=stopping_dispatcher)
+    engine.register_routine(_make_routine("rot_active"))
+    engine.register_routine(_make_routine("rot_queued"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("rot_active")
+    scheduler._pending_ids_in_queue.add("rot_active")
+    await scheduler._queue.put("rot_queued")
+    scheduler._pending_ids_in_queue.add("rot_queued")
+
+    scheduler.start()
+    await r1_started.wait()
+
+    # Interrompe o agendador via stop()
+    await scheduler.stop()
+
+    # 1. Estado é STOPPED (não SHUTDOWN)
+    assert scheduler.state == SchedulerState.STOPPED
+    # 2. Tarefa ativa foi cancelada e movida para supervisão
+    assert len(scheduler._pending_cancelled_tasks) == 1
+    # 3. Fila permanece preservada com o item seguinte
+    assert scheduler._queue.qsize() == 1
+    assert "rot_queued" in scheduler._pending_ids_in_queue
+
+    # 4. Libera a tarefa e verifica término limpo
+    unblock_r1.set()
+    await asyncio.sleep(0.02)
+    assert len(scheduler._pending_cancelled_tasks) == 0
+
+
+@pytest.mark.asyncio
+async def test_ach05_repeated_stop_and_shutdown_idempotency(temp_engine_paths, vtime, audit_collector):
+    """ACH-05: Chamadas repetidas a stop() e shutdown() são idempotentes e seguras."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    task_started = asyncio.Event()
+    unblock_event = asyncio.Event()
+
+    async def repeat_dispatcher(tool, params):
+        task_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await unblock_event.wait()
+            return "ok"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=repeat_dispatcher)
+    engine.register_routine(_make_routine("rot_repeat"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        shutdown_timeout_seconds=0.03,
+        cancel_timeout_seconds=0.03,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("rot_repeat")
+
+    scheduler.start()
+    await task_started.wait()
+
+    # Repetidas chamadas a stop
+    await scheduler.stop()
+    await scheduler.stop()
+    assert scheduler.state == SchedulerState.STOPPED
+    assert len(scheduler._pending_cancelled_tasks) == 1
+
+    # Repetidas chamadas a shutdown
+    await scheduler.shutdown()
+    await scheduler.shutdown()
+    assert scheduler.state == SchedulerState.SHUTDOWN
+    assert len(scheduler._pending_cancelled_tasks) == 1
+
+    # Desbloqueia e finaliza ordenadamente
+    unblock_event.set()
+    await asyncio.sleep(0.02)
+    assert len(scheduler._pending_cancelled_tasks) == 0
+
+
+@pytest.mark.asyncio
+async def test_ach05_serialization_pending_task_blocks_next_dispatch(temp_engine_paths, vtime, audit_collector):
+    """ACH-05: Tarefa antiga ainda ativa impede indevido disparo de nova rotina agendada."""
+    config_p, ledger_p = temp_engine_paths
+    logs, log_fn = audit_collector
+
+    r1_started = asyncio.Event()
+    unblock_r1 = asyncio.Event()
+    r2_executed = False
+
+    async def serial_dispatcher(tool, params):
+        nonlocal r2_executed
+        if not r1_started.is_set():
+            r1_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await unblock_r1.wait()
+                return "r1_done"
+        else:
+            r2_executed = True
+            return "r2_done"
+
+    engine = RoutineEngine(config_p, ledger_p, tool_dispatcher=serial_dispatcher)
+    engine.register_routine(_make_routine("r1"))
+    engine.register_routine(_make_routine("r2"))
+
+    scheduler = RoutineScheduler(
+        engine=engine,
+        clock=vtime.get_civil,
+        monotonic_clock=vtime.get_mono,
+        sleep_fn=vtime.fake_sleep,
+        audit_logger=log_fn,
+        cancel_timeout_seconds=0.03,
+        check_interval_seconds=0.01,
+    )
+    scheduler.enable()
+    await scheduler._queue.put("r1")
+    await scheduler._queue.put("r2")
+
+    scheduler.start()
+    await r1_started.wait()
+
+    # Interrompe o agendador: r1 entra em cancelamento pendente
+    await scheduler.stop()
+    assert len(scheduler._pending_cancelled_tasks) == 1
+
+    # Reinicia o scheduler: r1 continua rodando em background
+    scheduler.start()
+    await asyncio.sleep(0.03)
+
+    # Como r1 ainda está ativo em supervisão, r2 NÃO deve ter sido despachado
+    assert r2_executed is False
+    assert scheduler._queue.qsize() == 1
+
+    # Agora libera r1 para concluir
+    unblock_r1.set()
+    await asyncio.sleep(0.05)
+
+    # r1 concluiu e liberou a supervisão; r2 agora é despachado e conclui
+    assert len(scheduler._pending_cancelled_tasks) == 0
+    assert r2_executed is True
+    assert scheduler._queue.qsize() == 0
+
+    await scheduler.shutdown()

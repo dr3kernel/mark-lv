@@ -51,6 +51,7 @@ class RoutineScheduler:
         max_queue_size: int = 5,
         consecutive_failure_threshold: int = 5,
         shutdown_timeout_seconds: float = 5.0,
+        cancel_timeout_seconds: float = 2.0,
         deferral_expiration_seconds: float = 120.0,
         boot_deferral_expiration_seconds: float = 300.0,
     ):
@@ -63,6 +64,7 @@ class RoutineScheduler:
         self.max_queue_size = max_queue_size
         self.consecutive_failure_threshold = consecutive_failure_threshold
         self.shutdown_timeout_seconds = shutdown_timeout_seconds
+        self.cancel_timeout_seconds = cancel_timeout_seconds
         self.deferral_expiration_seconds = deferral_expiration_seconds
         self.boot_deferral_expiration_seconds = boot_deferral_expiration_seconds
 
@@ -72,12 +74,69 @@ class RoutineScheduler:
         self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=max_queue_size)
         self._loop_task: Optional[asyncio.Task] = None
         self._running_task: Optional[asyncio.Task] = None
+        self._running_routine_id: Optional[str] = None
+        self._pending_cancelled_tasks: Set[asyncio.Task] = set()
         self._consecutive_failures: int = 0
         self._pending_ids_in_queue: Set[str] = set()
 
         # Rastreamento de adiamentos (B2)
         # routine_id -> {"slot": str, "first_deferred_mono": float, "type": str}
         self._deferred_tracker: Dict[str, Dict[str, Any]] = {}
+
+    def _has_active_tasks(self) -> bool:
+        """Indica se há rotina agendada em execução ativa ou com cancelamento pendente."""
+        if self._running_task is not None and not self._running_task.done():
+            return True
+        for t in list(self._pending_cancelled_tasks):
+            if not t.done():
+                return True
+        return False
+
+    def _supervise_pending_task(self, task: asyncio.Task, routine_id: str) -> None:
+        """Mantém referência forte e registra callback único para tarefa do scheduler com cancelamento pendente."""
+        if task in self._pending_cancelled_tasks:
+            return
+        self._pending_cancelled_tasks.add(task)
+
+        def _on_late_task_done(t: asyncio.Task) -> None:
+            self._pending_cancelled_tasks.discard(t)
+            try:
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        self.log_audit("SCHEDULER_LATE_EXCEPTION", {
+                            "id": routine_id,
+                            "error": str(exc),
+                        })
+                        self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                            "id": routine_id,
+                            "status": "failed",
+                            "event": "late_task_exception",
+                            "error": str(exc),
+                        })
+                    else:
+                        self.log_audit("SCHEDULER_LATE_COMPLETED", {"id": routine_id})
+                        self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                            "id": routine_id,
+                            "status": "executed",
+                            "event": "late_task_completed",
+                        })
+                else:
+                    self.log_audit("SCHEDULER_LATE_CANCELLED", {"id": routine_id})
+                    self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                        "id": routine_id,
+                        "status": "cancelled",
+                        "event": "late_task_cancelled",
+                    })
+            except Exception as e:
+                self.log_audit("ROUTINE_TERMINAL_OUTCOME", {
+                    "id": routine_id,
+                    "status": "failed",
+                    "event": "late_observer_error",
+                    "error": str(e),
+                })
+
+        task.add_done_callback(_on_late_task_done)
 
     # ── Auditoria Mascarada ──────────────────────────────────────────────────
 
@@ -154,7 +213,7 @@ class RoutineScheduler:
             self.log_audit("SCHEDULER_RESUMED", {})
 
     async def stop(self) -> None:
-        """Interrompe o loop do agendador."""
+        """Interrompe o loop do agendador e solicita cancelamento da rotina ativa sem travar."""
         if self._state in (SchedulerState.STOPPED, SchedulerState.SHUTDOWN):
             return
 
@@ -166,10 +225,47 @@ class RoutineScheduler:
             except asyncio.CancelledError:
                 pass
             self._loop_task = None
+
+        if self._running_task and not self._running_task.done():
+            running_id = self._running_routine_id or "unknown"
+            self._running_task.cancel()
+            try:
+                done, pending = await asyncio.wait(
+                    {self._running_task}, timeout=self.cancel_timeout_seconds
+                )
+                if self._running_task in pending:
+                    self.log_audit("SCHEDULER_STOP_CANCEL_TIMEOUT", {
+                        "id": running_id,
+                        "cancel_timeout_seconds": self.cancel_timeout_seconds,
+                    })
+                    self._supervise_pending_task(self._running_task, running_id)
+                else:
+                    try:
+                        if not self._running_task.cancelled():
+                            exc = self._running_task.exception()
+                            if exc is not None:
+                                self.log_audit("SCHEDULER_STOP_TASK_ERROR", {"id": running_id, "error": str(exc)})
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            except asyncio.CancelledError:
+                if not self._running_task.done():
+                    self._supervise_pending_task(self._running_task, running_id)
+                raise
+            except Exception as exc:
+                self.log_audit("SCHEDULER_STOP_TASK_ERROR", {"id": running_id, "error": str(exc)})
+            finally:
+                if self._running_task is not None and not self._running_task.done():
+                    self._supervise_pending_task(self._running_task, running_id)
+                self._running_task = None
+                self._running_routine_id = None
+
         self.log_audit("SCHEDULER_STOPPED", {})
 
     async def shutdown(self) -> None:
-        """Encerramento completo cooperativo com timeout de segurança (B8)."""
+        """Encerramento completo cooperativo com timeout de segurança e supervisão (B8, ACH-05-A/D)."""
+        if self._state == SchedulerState.SHUTDOWN:
+            return
+
         self._state = SchedulerState.SHUTDOWN
         self.log_audit("SCHEDULER_SHUTDOWN_START", {})
 
@@ -197,6 +293,7 @@ class RoutineScheduler:
 
         # 3. Interrupção cooperativa da rotina em execução
         if self._running_task and not self._running_task.done():
+            running_id = self._running_routine_id or "unknown"
             # Aciona stop_all do engine para sinalizar cancelamento cooperativo aos passos
             try:
                 self.engine.stop_all(reason="scheduler_shutdown")
@@ -215,15 +312,48 @@ class RoutineScheduler:
                 })
                 self._running_task.cancel()
                 try:
-                    await self._running_task
-                except (asyncio.CancelledError, Exception):
-                    pass
+                    done, pending = await asyncio.wait(
+                        {self._running_task}, timeout=self.cancel_timeout_seconds
+                    )
+                    if self._running_task in pending:
+                        self.log_audit("SHUTDOWN_CANCEL_TIMEOUT", {
+                            "id": running_id,
+                            "cancel_timeout_seconds": self.cancel_timeout_seconds,
+                        })
+                        self._supervise_pending_task(self._running_task, running_id)
+                    else:
+                        try:
+                            if not self._running_task.cancelled():
+                                exc = self._running_task.exception()
+                                if exc is not None:
+                                    self.log_audit("SHUTDOWN_TASK_ERROR", {"error": str(exc)})
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                except asyncio.CancelledError:
+                    if not self._running_task.done():
+                        self._supervise_pending_task(self._running_task, running_id)
+                    raise
+                except Exception as exc:
+                    self.log_audit("SHUTDOWN_TASK_ERROR", {"error": str(exc)})
             except asyncio.CancelledError:
+                if not self._running_task.done():
+                    self._supervise_pending_task(self._running_task, running_id)
                 raise
             except Exception as e:
                 self.log_audit("SHUTDOWN_TASK_ERROR", {"error": str(e)})
             finally:
+                if self._running_task is not None and not self._running_task.done():
+                    self._supervise_pending_task(self._running_task, running_id)
                 self._running_task = None
+                self._running_routine_id = None
+
+        # 4. Concede espera limitada para tarefas ainda ativas sob supervisão
+        alive_pending = [t for t in self._pending_cancelled_tasks if not t.done()]
+        if alive_pending:
+            try:
+                await asyncio.wait(alive_pending, timeout=min(self.cancel_timeout_seconds, 1.0))
+            except Exception:
+                pass
 
         self.log_audit("SCHEDULER_SHUTDOWN_COMPLETE", {})
 
@@ -392,12 +522,13 @@ class RoutineScheduler:
                             "maxsize": self.max_queue_size,
                         })
 
-                # 3. Despacho supervisionado: exatamente uma rotina por vez (B4)
-                if self._running_task is None or self._running_task.done():
+                # 3. Despacho supervisionado: exatamente uma rotina por vez (B4, ACH-05-A/C/D)
+                if not self._has_active_tasks():
                     if not self._queue.empty():
                         try:
                             next_id = self._queue.get_nowait()
                             self._pending_ids_in_queue.discard(next_id)
+                            self._running_routine_id = next_id
                             self._running_task = asyncio.create_task(
                                 self._execute_supervised(next_id)
                             )
@@ -460,3 +591,6 @@ class RoutineScheduler:
                 self.log_audit("SCHEDULER_AUTO_PAUSED_CONSECUTIVE_FAILURES", {
                     "failures": self._consecutive_failures,
                 })
+        finally:
+            if self._running_routine_id == routine_id:
+                self._running_routine_id = None
